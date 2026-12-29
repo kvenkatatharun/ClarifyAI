@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { motion, useReducedMotion } from 'framer-motion'
 import {
@@ -30,23 +30,57 @@ import {
   X,
   XCircle,
 } from 'lucide-react'
-import { AiAnalysisPanel } from '../components/dashboard/AiAnalysisPanel'
-import { DeveloperProfileEditor } from '../components/dashboard/DeveloperProfileEditor'
-import { FindDevelopersPanel } from '../components/dashboard/FindDevelopersPanel'
-import { InvitationsPanel } from '../components/dashboard/InvitationsPanel'
-import { ProjectsPanel } from '../components/dashboard/ProjectsPanel'
-import {
-  BriefsSection,
-  ClarificationsSection,
-  MessagesSection,
-  SharedWorkspaceModal,
-} from '../components/dashboard/WorkspacePanel'
 import { SparkleEffect } from '../components/SparkleEffect'
 import { useAuth } from '../context/AuthContext'
 import { authApi } from '../services/api'
 import { BrandMark } from '../shared/BrandMark'
 import { useSparkleBursts } from '../shared/useSparkleBursts'
 import './DashboardPage.css'
+
+const AiAnalysisPanel = lazy(() =>
+  import('../components/dashboard/AiAnalysisPanel').then((m) => ({ default: m.AiAnalysisPanel })),
+)
+const DeveloperProfileEditor = lazy(() =>
+  import('../components/dashboard/DeveloperProfileEditor').then((m) => ({
+    default: m.DeveloperProfileEditor,
+  })),
+)
+const FindDevelopersPanel = lazy(() =>
+  import('../components/dashboard/FindDevelopersPanel').then((m) => ({
+    default: m.FindDevelopersPanel,
+  })),
+)
+const InvitationsPanel = lazy(() =>
+  import('../components/dashboard/InvitationsPanel').then((m) => ({ default: m.InvitationsPanel })),
+)
+const ProjectsPanel = lazy(() =>
+  import('../components/dashboard/ProjectsPanel').then((m) => ({ default: m.ProjectsPanel })),
+)
+const BriefsSection = lazy(() =>
+  import('../components/dashboard/WorkspacePanel').then((m) => ({ default: m.BriefsSection })),
+)
+const ClarificationsSection = lazy(() =>
+  import('../components/dashboard/WorkspacePanel').then((m) => ({
+    default: m.ClarificationsSection,
+  })),
+)
+const MessagesSection = lazy(() =>
+  import('../components/dashboard/WorkspacePanel').then((m) => ({ default: m.MessagesSection })),
+)
+const SharedWorkspaceModal = lazy(() =>
+  import('../components/dashboard/WorkspacePanel').then((m) => ({
+    default: m.SharedWorkspaceModal,
+  })),
+)
+
+function PanelSuspenseFallback() {
+  return (
+    <div className="dash-loading-card" role="status" aria-live="polite">
+      <Loader2 size={20} className="spin-icon" aria-hidden="true" />
+      <span>Loading module...</span>
+    </div>
+  )
+}
 
 const CLIENT_SIDEBAR_ITEMS = [
   { id: 'overview', label: 'Overview', Icon: LayoutDashboard },
@@ -138,17 +172,22 @@ export function DashboardPage({ expectedRole }) {
     [accessToken],
   )
 
+  const applyDashboardPayload = useCallback((res) => {
+    setDashboardData(res)
+    if (Array.isArray(res?.overview?.recent_notifications)) {
+      setNotifications(res.overview.recent_notifications)
+      setUnreadNotifications(res.overview.unread_notifications ?? 0)
+    }
+    setLoading(false)
+  }, [])
+
   const fetchDashboard = useCallback(
     () => {
       const fetcher =
         expectedRole === 'developer' ? authApi.developerDashboard : authApi.clientDashboard
 
-      fetchNotifications()
       return fetcher(accessToken)
-        .then((res) => {
-          setDashboardData(res)
-          setLoading(false)
-        })
+        .then(applyDashboardPayload)
         .catch((err) => {
           if (err?.status === 401 || err?.status === 404) {
             clearSession()
@@ -182,7 +221,7 @@ export function DashboardPage({ expectedRole }) {
           setLoading(false)
         })
     },
-    [accessToken, clearSession, expectedRole, fetchNotifications, navigate, user?.role],
+    [accessToken, applyDashboardPayload, clearSession, expectedRole, navigate, user?.role],
   )
 
   useEffect(() => {
@@ -190,20 +229,10 @@ export function DashboardPage({ expectedRole }) {
     const fetcher =
       expectedRole === 'developer' ? authApi.developerDashboard : authApi.clientDashboard
 
-    authApi
-      .listNotifications(accessToken)
-      .then((nRes) => {
-        if (!active) return
-        setNotifications(nRes.notifications || [])
-        setUnreadNotifications(nRes.unread_count ?? 0)
-      })
-      .catch(() => {})
-
     fetcher(accessToken)
       .then((res) => {
         if (!active) return
-        setDashboardData(res)
-        setLoading(false)
+        applyDashboardPayload(res)
       })
       .catch((err) => {
         if (!active) return
@@ -242,7 +271,7 @@ export function DashboardPage({ expectedRole }) {
     return () => {
       active = false
     }
-  }, [accessToken, clearSession, expectedRole, navigate, user?.role])
+  }, [accessToken, applyDashboardPayload, clearSession, expectedRole, navigate, user?.role])
 
   const handleLogout = async (event) => {
     if (loggingOut) return
@@ -757,84 +786,86 @@ export function DashboardPage({ expectedRole }) {
               </>
             )}
 
-            {activeTab === 'new-project' && !isDeveloper && (
-              <ProjectsPanel
-                mode="create"
-                role="client"
-                accessToken={accessToken}
-                onProjectsChanged={() => fetchDashboard(false)}
-              />
-            )}
+            <Suspense fallback={<PanelSuspenseFallback />}>
+              {activeTab === 'new-project' && !isDeveloper && (
+                <ProjectsPanel
+                  mode="create"
+                  role="client"
+                  accessToken={accessToken}
+                  onProjectsChanged={() => fetchDashboard(false)}
+                />
+              )}
 
-            {activeTab === 'my-projects' && (
-              <ProjectsPanel
-                mode="list"
-                role={role}
-                accessToken={accessToken}
-                onProjectsChanged={() => fetchDashboard(false)}
-                onOpenFindDevelopers={() => setActiveTab('find-developers')}
-                onOpenWorkspace={(pid) => setWorkspaceProjectId(pid)}
-              />
-            )}
+              {activeTab === 'my-projects' && (
+                <ProjectsPanel
+                  mode="list"
+                  role={role}
+                  accessToken={accessToken}
+                  onProjectsChanged={() => fetchDashboard(false)}
+                  onOpenFindDevelopers={() => setActiveTab('find-developers')}
+                  onOpenWorkspace={(pid) => setWorkspaceProjectId(pid)}
+                />
+              )}
 
-            {activeTab === 'clarifications' && (
-              <ClarificationsSection
-                accessToken={accessToken}
-                role={role}
-                onUpdated={() => fetchDashboard()}
-              />
-            )}
+              {activeTab === 'clarifications' && (
+                <ClarificationsSection
+                  accessToken={accessToken}
+                  role={role}
+                  onUpdated={() => fetchDashboard()}
+                />
+              )}
 
-            {activeTab === 'project-briefs' && (
-              <BriefsSection
-                accessToken={accessToken}
-                role={role}
-                onUpdated={() => fetchDashboard()}
-              />
-            )}
+              {activeTab === 'project-briefs' && (
+                <BriefsSection
+                  accessToken={accessToken}
+                  role={role}
+                  onUpdated={() => fetchDashboard()}
+                />
+              )}
 
-            {activeTab === 'messages' && (
-              <MessagesSection
-                accessToken={accessToken}
-                role={role}
-                onUpdated={() => fetchDashboard()}
-              />
-            )}
+              {activeTab === 'messages' && (
+                <MessagesSection
+                  accessToken={accessToken}
+                  role={role}
+                  onUpdated={() => fetchDashboard()}
+                />
+              )}
 
-            {activeTab === 'invited-developers' && !isDeveloper && (
-              <InvitationsPanel
-                role="client"
-                accessToken={accessToken}
-                onInvitationsChanged={() => fetchDashboard(false)}
-              />
-            )}
+              {activeTab === 'invited-developers' && !isDeveloper && (
+                <InvitationsPanel
+                  role="client"
+                  accessToken={accessToken}
+                  onInvitationsChanged={() => fetchDashboard(false)}
+                />
+              )}
 
-            {activeTab === 'incoming-invitations' && isDeveloper && (
-              <InvitationsPanel
-                role="developer"
-                accessToken={accessToken}
-                onInvitationsChanged={() => fetchDashboard(false)}
-              />
-            )}
+              {activeTab === 'incoming-invitations' && isDeveloper && (
+                <InvitationsPanel
+                  role="developer"
+                  accessToken={accessToken}
+                  onInvitationsChanged={() => fetchDashboard(false)}
+                />
+              )}
 
-            {activeTab === 'find-developers' && !isDeveloper && (
-              <FindDevelopersPanel
-                accessToken={accessToken}
-                onInvited={() => fetchDashboard(false)}
-                onOpenNewProject={() => setActiveTab('new-project')}
-              />
-            )}
+              {activeTab === 'find-developers' && !isDeveloper && (
+                <FindDevelopersPanel
+                  accessToken={accessToken}
+                  onInvited={() => fetchDashboard(false)}
+                  onOpenNewProject={() => setActiveTab('new-project')}
+                />
+              )}
 
-            {activeTab === 'my-developer-profile' && isDeveloper && (
-              <DeveloperProfileEditor accessToken={accessToken} username={username} />
-            )}
+              {activeTab === 'my-developer-profile' && isDeveloper && (
+                <DeveloperProfileEditor accessToken={accessToken} username={username} />
+              )}
 
-            {activeTab === 'ai-analysis' && isDeveloper && (
-              <AiAnalysisPanel
-                accessToken={accessToken}
-                onUpdated={() => fetchDashboard()}
-              />
-            )}
+              {activeTab === 'ai-analysis' && isDeveloper && (
+                <AiAnalysisPanel
+                  accessToken={accessToken}
+                  onUpdated={() => fetchDashboard()}
+                />
+              )}
+            </Suspense>
 
             {activeTab === 'my-profile' && !isDeveloper && (
               <motion.section
@@ -1031,13 +1062,15 @@ export function DashboardPage({ expectedRole }) {
           </div>
         )}
         {workspaceProjectId && (
-          <SharedWorkspaceModal
-            accessToken={accessToken}
-            role={role}
-            projectId={workspaceProjectId}
-            onClose={() => setWorkspaceProjectId('')}
-            onUpdated={() => fetchDashboard()}
-          />
+          <Suspense fallback={<PanelSuspenseFallback />}>
+            <SharedWorkspaceModal
+              accessToken={accessToken}
+              role={role}
+              projectId={workspaceProjectId}
+              onClose={() => setWorkspaceProjectId('')}
+              onUpdated={() => fetchDashboard()}
+            />
+          </Suspense>
         )}
       </main>
     </div>

@@ -1,46 +1,12 @@
-import { useEffect, useState } from 'react'
 import { Navigate, useLocation } from 'react-router-dom'
 import { Loader2, ShieldCheck } from 'lucide-react'
 import { getDashboardPathForRole, useAuth } from '../context/AuthContext'
-import { authApi } from '../services/api'
 
 export function ProtectedRoute({ children, requiredRole = null }) {
-  const { accessToken, isAuthenticated, clearSession } = useAuth()
+  const { accessToken, role, isAuthenticated, sessionVerified, verifying } = useAuth()
   const location = useLocation()
-  const [verifiedAuth, setVerifiedAuth] = useState(null) // { token, role }
-  const [deniedToken, setDeniedToken] = useState(null)
 
-  useEffect(() => {
-    if (!accessToken || deniedToken === accessToken || verifiedAuth?.token === accessToken) {
-      return undefined
-    }
-
-    let cancelled = false
-    authApi
-      .me(accessToken)
-      .then((res) => {
-        if (cancelled) return
-        const verifiedRole = res.user?.role || res.role || null
-        if (!getDashboardPathForRole(verifiedRole)) {
-          clearSession()
-          setDeniedToken(accessToken)
-          return
-        }
-        setVerifiedAuth({ token: accessToken, role: verifiedRole })
-      })
-      .catch(() => {
-        if (!cancelled) {
-          clearSession()
-          setDeniedToken(accessToken)
-        }
-      })
-
-    return () => {
-      cancelled = true
-    }
-  }, [accessToken, verifiedAuth, deniedToken, clearSession])
-
-  if (!accessToken || !isAuthenticated || deniedToken === accessToken) {
+  if (!accessToken || !isAuthenticated) {
     return (
       <Navigate
         to="/login"
@@ -53,7 +19,7 @@ export function ProtectedRoute({ children, requiredRole = null }) {
     )
   }
 
-  if (!verifiedAuth || verifiedAuth.token !== accessToken) {
+  if (verifying && !sessionVerified) {
     return (
       <div className="route-guard-screen" role="status" aria-live="polite">
         <div className="route-guard-card">
@@ -69,8 +35,13 @@ export function ProtectedRoute({ children, requiredRole = null }) {
     )
   }
 
-  if (requiredRole && verifiedAuth.role !== requiredRole) {
-    const ownPath = getDashboardPathForRole(verifiedAuth.role) || '/login'
+  const verifiedRole = role || null
+  if (!getDashboardPathForRole(verifiedRole)) {
+    return <Navigate to="/login" replace />
+  }
+
+  if (requiredRole && verifiedRole !== requiredRole) {
+    const ownPath = getDashboardPathForRole(verifiedRole) || '/login'
     return <Navigate to={ownPath} replace />
   }
 

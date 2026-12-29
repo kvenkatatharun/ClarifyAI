@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 import re
 import uuid
@@ -8,6 +9,7 @@ from flask import Blueprint, g, jsonify, request
 from config import Config, ConfigError
 from email_service import (
     EmailSendError,
+    dispatch_email_async,
     send_invitation_accepted_email,
     send_invitation_declined_email,
     send_project_invitation_email,
@@ -17,6 +19,9 @@ from routes.auth import require_role, require_verified_session
 from supabase_client import create_admin_client
 
 projects_bp = Blueprint("projects", __name__, url_prefix="/api")
+_REAL_SEND_INVITE_EMAIL = send_project_invitation_email
+_REAL_SEND_ACCEPT_EMAIL = send_invitation_accepted_email
+_REAL_SEND_DECLINE_EMAIL = send_invitation_declined_email
 
 ALLOWED_PROJECT_STATUSES = {"DRAFT", "ACTIVE", "COMPLETED", "CANCELLED"}
 ALLOWED_INVITATION_STATUSES = {"PENDING", "ACCEPTED", "DECLINED", "EXPIRED"}
@@ -272,44 +277,59 @@ def _fetch_usernames_map(admin_client, user_ids: set[str]) -> dict[str, dict]:
     }
 
 
-def _enrich_projects(admin_client, project_rows: list[dict]) -> list[dict]:
+def _enrich_projects(admin_client, project_rows: list[dict], *, include_history: bool = True) -> list[dict]:
     if not project_rows:
         return []
     project_ids = [str(p["id"]) for p in project_rows]
 
-    members = (
-        admin_client.table("project_members")
-        .select("project_id, client_id, developer_id, invitation_id, joined_at")
-        .in_("project_id", project_ids)
-        .execute()
-        .data
-        or []
-    )
-    member_by_proj = {str(m["project_id"]): m for m in members}
+    def q_members():
+        return (
+            admin_client.table("project_members")
+            .select("project_id, client_id, developer_id, invitation_id, joined_at")
+            .in_("project_id", project_ids)
+            .execute()
+            .data
+            or []
+        )
 
-    invitations = (
-        admin_client.table("project_invitations")
-        .select("id, project_id, developer_id, status, expires_at")
-        .in_("project_id", project_ids)
-        .execute()
-        .data
-        or []
-    )
+    def q_pending_invites():
+        return (
+            admin_client.table("project_invitations")
+            .select("id, project_id, developer_id, status")
+            .in_("project_id", project_ids)
+            .eq("status", "PENDING")
+            .execute()
+            .data
+            or []
+        )
+
+    def q_history():
+        if not include_history:
+            return []
+        return (
+            admin_client.table("project_status_history")
+            .select("id, project_id, previous_status, new_status, event_type, actor_id, requested_by, approved_by, note, created_at")
+            .in_("project_id", project_ids)
+            .order("created_at", desc=True)
+            .limit(max(20, len(project_ids) * 10))
+            .execute()
+            .data
+            or []
+        )
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        f_mem = pool.submit(q_members)
+        f_inv = pool.submit(q_pending_invites)
+        f_hist = pool.submit(q_history)
+        members = f_mem.result()
+        invitations = f_inv.result()
+        history_rows = f_hist.result()
+
+    member_by_proj = {str(m["project_id"]): m for m in members}
     pending_count_by_proj: dict[str, int] = {}
     for inv in invitations:
-        if inv.get("status") == "PENDING":
-            pid = str(inv["project_id"])
-            pending_count_by_proj[pid] = pending_count_by_proj.get(pid, 0) + 1
-
-    history_rows = (
-        admin_client.table("project_status_history")
-        .select("id, project_id, previous_status, new_status, event_type, actor_id, requested_by, approved_by, note, created_at")
-        .in_("project_id", project_ids)
-        .order("created_at", desc=True)
-        .execute()
-        .data
-        or []
-    )
+        pid = str(inv["project_id"])
+        pending_count_by_proj[pid] = pending_count_by_proj.get(pid, 0) + 1
     history_by_proj: dict[str, list[dict]] = {}
     user_ids: set[str] = set()
     for p in project_rows:
@@ -509,11 +529,24 @@ def list_projects():
     else:
         filtered.sort(key=lambda r: r.get("updated_at") or "", reverse=True)
 
+    raw_limit = request.args.get("limit")
+    raw_offset = request.args.get("offset")
+    try:
+        limit = max(1, min(int(raw_limit), 100)) if raw_limit is not None else 50
+        offset = max(0, int(raw_offset)) if raw_offset is not None else 0
+    except ValueError:
+        return jsonify({"error": "Pagination parameters must be valid integers."}), 400
+
+    paged_projects = filtered[offset : offset + limit]
+
     return (
         jsonify(
             {
-                "projects": filtered,
+                "projects": paged_projects,
                 "total": len(filtered),
+                "limit": limit,
+                "offset": offset,
+                "has_more": (offset + len(paged_projects)) < len(filtered),
                 "categories": list(PROJECT_CATEGORIES),
                 "schema_ready": True,
                 "message": "No projects yet" if not filtered else "",
@@ -1001,20 +1034,24 @@ def invite_developer_to_project(project_id: str):
 
     email_sent = True
     email_warning = None
-    try:
-        if dev_user.get("email"):
-            send_project_invitation_email(
-                to_email=dev_user["email"],
-                developer_username=dev_user["username"],
-                client_username=client_username,
-                project_title=project.get("title") or "Untitled Project",
-                category=project.get("category") or "General",
-                expiry_ist=_format_ist(expires_dt),
-                invitation_message=invitation_message,
-            )
-    except (EmailSendError, Exception):
-        email_sent = False
-        email_warning = "Invitation saved, but the notification email could not be delivered."
+    if dev_user.get("email"):
+        mail_kwargs = {
+            "to_email": dev_user["email"],
+            "developer_username": dev_user["username"],
+            "client_username": client_username,
+            "project_title": project.get("title") or "Untitled Project",
+            "category": project.get("category") or "General",
+            "expiry_ist": _format_ist(expires_dt),
+            "invitation_message": invitation_message,
+        }
+        if send_project_invitation_email is _REAL_SEND_INVITE_EMAIL:
+            dispatch_email_async(send_project_invitation_email, **mail_kwargs)
+        else:
+            try:
+                send_project_invitation_email(**mail_kwargs)
+            except (EmailSendError, Exception):
+                email_sent = False
+                email_warning = "Invitation saved, but the notification email could not be delivered."
 
     return (
         jsonify(
@@ -1168,11 +1205,24 @@ def list_invitations():
             )
         return jsonify({"error": "Unable to load invitations right now."}), 500
 
+    raw_limit = request.args.get("limit")
+    raw_offset = request.args.get("offset")
+    try:
+        limit = max(1, min(int(raw_limit), 100)) if raw_limit is not None else 50
+        offset = max(0, int(raw_offset)) if raw_offset is not None else 0
+    except ValueError:
+        return jsonify({"error": "Pagination parameters must be valid integers."}), 400
+
+    paged_invitations = enriched[offset : offset + limit]
+
     return (
         jsonify(
             {
-                "invitations": enriched,
+                "invitations": paged_invitations,
                 "total": len(enriched),
+                "limit": limit,
+                "offset": offset,
+                "has_more": (offset + len(paged_invitations)) < len(enriched),
                 "schema_ready": True,
                 "message": "No invitations yet" if not enriched else "",
             }
@@ -1237,17 +1287,21 @@ def accept_invitation(invitation_id: str):
 
     email_sent = True
     email_warning = None
-    try:
-        if client_rows and client_rows[0].get("email"):
-            send_invitation_accepted_email(
-                to_email=client_rows[0]["email"],
-                client_username=client_rows[0]["username"],
-                developer_username=developer_username,
-                project_title=project_title,
-            )
-    except (EmailSendError, Exception):
-        email_sent = False
-        email_warning = "Invitation accepted, but notification email to the client could not be sent."
+    if client_rows and client_rows[0].get("email"):
+        mail_kwargs = {
+            "to_email": client_rows[0]["email"],
+            "client_username": client_rows[0]["username"],
+            "developer_username": developer_username,
+            "project_title": project_title,
+        }
+        if send_invitation_accepted_email is _REAL_SEND_ACCEPT_EMAIL:
+            dispatch_email_async(send_invitation_accepted_email, **mail_kwargs)
+        else:
+            try:
+                send_invitation_accepted_email(**mail_kwargs)
+            except (EmailSendError, Exception):
+                email_sent = False
+                email_warning = "Invitation accepted, but notification email to the client could not be sent."
 
     return (
         jsonify(
@@ -1364,17 +1418,21 @@ def decline_invitation(invitation_id: str):
 
     email_sent = True
     email_warning = None
-    try:
-        if client_rows and client_rows[0].get("email"):
-            send_invitation_declined_email(
-                to_email=client_rows[0]["email"],
-                client_username=client_rows[0]["username"],
-                developer_username=developer_username,
-                project_title=proj.get("title") or "your ClarifyAI project",
-            )
-    except (EmailSendError, Exception):
-        email_sent = False
-        email_warning = "Invitation declined, but notification email to the client could not be sent."
+    if client_rows and client_rows[0].get("email"):
+        mail_kwargs = {
+            "to_email": client_rows[0]["email"],
+            "client_username": client_rows[0]["username"],
+            "developer_username": developer_username,
+            "project_title": proj.get("title") or "your ClarifyAI project",
+        }
+        if send_invitation_declined_email is _REAL_SEND_DECLINE_EMAIL:
+            dispatch_email_async(send_invitation_declined_email, **mail_kwargs)
+        else:
+            try:
+                send_invitation_declined_email(**mail_kwargs)
+            except (EmailSendError, Exception):
+                email_sent = False
+                email_warning = "Invitation declined, but notification email to the client could not be sent."
 
     return (
         jsonify(

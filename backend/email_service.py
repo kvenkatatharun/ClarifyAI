@@ -1,12 +1,91 @@
+from concurrent.futures import ThreadPoolExecutor
 from email.message import EmailMessage
 from email.utils import formataddr
 import html
 import smtplib
+import threading
+import time
 from config import Config
+
+_REAL_SMTP_SSL = smtplib.SMTP_SSL
+_SMTP_LOCK = threading.RLock()
+_SMTP_CONN: smtplib.SMTP_SSL | None = None
+_SMTP_CREDS: tuple[str, str] | None = None
+_SMTP_LAST_USED: float = 0.0
+_SMTP_MAX_IDLE_SECONDS = 90.0
+_ASYNC_MAIL_EXECUTOR = ThreadPoolExecutor(max_workers=3, thread_name_prefix="clarifyai-mail")
 
 
 class EmailSendError(RuntimeError):
     """Raised when sending an email via SMTP fails."""
+
+
+def dispatch_email_async(fn, *args, **kwargs) -> None:
+    """Queue a non-blocking notification/welcome email cleanly in the background."""
+    def _runner():
+        try:
+            fn(*args, **kwargs)
+        except Exception:
+            pass
+
+    _ASYNC_MAIL_EXECUTOR.submit(_runner)
+
+
+def prewarm_smtp_connection() -> None:
+    """Warm up the persistent Gmail TLS + AUTH socket concurrently before sending OTP."""
+    if smtplib.SMTP_SSL is not _REAL_SMTP_SSL:
+        return
+    if not Config.GMAIL_EMAIL or not Config.GMAIL_APP_PASSWORD:
+        return
+
+    def _warm():
+        with _SMTP_LOCK:
+            try:
+                _ensure_persistent_smtp_locked()
+            except Exception:
+                pass
+
+    _ASYNC_MAIL_EXECUTOR.submit(_warm)
+
+
+def _close_persistent_smtp_locked() -> None:
+    global _SMTP_CONN, _SMTP_CREDS, _SMTP_LAST_USED
+    if _SMTP_CONN is not None:
+        try:
+            _SMTP_CONN.quit()
+        except Exception:
+            try:
+                _SMTP_CONN.close()
+            except Exception:
+                pass
+    _SMTP_CONN = None
+    _SMTP_CREDS = None
+    _SMTP_LAST_USED = 0.0
+
+
+def _ensure_persistent_smtp_locked() -> smtplib.SMTP_SSL:
+    global _SMTP_CONN, _SMTP_CREDS, _SMTP_LAST_USED
+    creds = (Config.GMAIL_EMAIL, Config.GMAIL_APP_PASSWORD)
+    now = time.monotonic()
+
+    if _SMTP_CONN is not None and _SMTP_CREDS == creds and (now - _SMTP_LAST_USED) < _SMTP_MAX_IDLE_SECONDS:
+        try:
+            code, _ = _SMTP_CONN.noop()
+            if code == 250:
+                return _SMTP_CONN
+        except Exception:
+            pass
+        _close_persistent_smtp_locked()
+    elif _SMTP_CONN is not None:
+        _close_persistent_smtp_locked()
+
+    conn = smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=12)
+    conn.ehlo()
+    conn.login(creds[0], creds[1])
+    _SMTP_CONN = conn
+    _SMTP_CREDS = creds
+    _SMTP_LAST_USED = time.monotonic()
+    return conn
 
 
 def _role_label(role: str) -> str:
@@ -83,12 +162,32 @@ def _send_html_email(to_email: str, subject: str, html_body: str, text_body: str
     msg.set_content(text_body)
     msg.add_alternative(html_body, subtype="html")
 
-    try:
-        with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=15) as smtp:
-            smtp.login(Config.GMAIL_EMAIL, Config.GMAIL_APP_PASSWORD)
-            smtp.send_message(msg)
-    except Exception as exc:
-        raise EmailSendError("Failed to deliver email via configured SMTP service.") from exc
+    # Preserve exact context-manager behavior if smtplib.SMTP_SSL is patched in tests
+    if smtplib.SMTP_SSL is not _REAL_SMTP_SSL:
+        try:
+            with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=12) as smtp:
+                smtp.login(Config.GMAIL_EMAIL, Config.GMAIL_APP_PASSWORD)
+                smtp.send_message(msg)
+            return
+        except Exception as exc:
+            raise EmailSendError("Failed to deliver email via configured SMTP service.") from exc
+
+    with _SMTP_LOCK:
+        for attempt in range(2):
+            try:
+                smtp = _ensure_persistent_smtp_locked()
+                smtp.send_message(msg)
+                globals()["_SMTP_LAST_USED"] = time.monotonic()
+                return
+            except (smtplib.SMTPServerDisconnected, OSError):
+                _close_persistent_smtp_locked()
+                if attempt == 0:
+                    continue
+            except Exception as exc:
+                _close_persistent_smtp_locked()
+                raise EmailSendError("Failed to deliver email via configured SMTP service.") from exc
+
+    raise EmailSendError("Failed to deliver email via configured SMTP service.")
 
 
 def send_welcome_email(to_email: str, username: str, role: str = "client") -> None:

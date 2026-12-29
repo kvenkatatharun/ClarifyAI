@@ -38,6 +38,7 @@ class Config:
         os.getenv("AI_MODEL") or os.getenv("GEMINI_MODEL") or ""
     ).strip()
     AI_TIMEOUT_SECONDS: int = int(os.getenv("AI_TIMEOUT_SECONDS", "180"))
+    AI_THINKING_BUDGET: int = int(os.getenv("AI_THINKING_BUDGET", "512"))
 
     PORT: int = int(os.getenv("PORT", "5000"))
     DEBUG: bool = os.getenv("FLASK_DEBUG", "false").lower() == "true"

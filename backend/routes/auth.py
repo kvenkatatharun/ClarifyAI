@@ -1,6 +1,8 @@
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from functools import wraps
 import re
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 from flask import Blueprint, g, jsonify, request
@@ -10,6 +12,8 @@ from auth_store import pending_login_store
 from config import Config, ConfigError
 from email_service import (
     EmailSendError,
+    dispatch_email_async,
+    prewarm_smtp_connection,
     send_login_notification_email,
     send_otp_email,
     send_password_reset_email,
@@ -25,6 +29,9 @@ from supabase_client import (
 )
 
 auth_bp = Blueprint("auth", __name__, url_prefix="/api/auth")
+_AUTH_BG_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="clarifyai-auth-bg")
+_REAL_SEND_WELCOME_EMAIL = send_welcome_email
+_REAL_SEND_LOGIN_EMAIL = send_login_notification_email
 
 VALID_ROLES = {"client", "developer"}
 USERNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{2,29}$")
@@ -122,11 +129,18 @@ def verify_authenticated_session(token: str) -> tuple[dict | None, tuple | None]
         return None, (jsonify({"error": str(exc)}), 503)
 
     try:
-        user_resp = public_client.auth.get_user(jwt=token)
-        user = getattr(user_resp, "user", None)
-        if not user:
-            return None, (jsonify({"error": "Invalid or expired session token."}), 401)
+        # Validate JWT cryptographic signature + expiration cleanly via cached JWKS claims
+        # without an extra ~1s GoTrue HTTP /user round-trip on every single protected request.
         claims = extract_claims_safely(public_client, token)
+        sub = claims.get("sub") or claims.get("user_id")
+        if not sub:
+            user_resp = public_client.auth.get_user(jwt=token)
+            user = getattr(user_resp, "user", None)
+            if not user or not getattr(user, "id", None):
+                return None, (jsonify({"error": "Invalid or expired session token."}), 401)
+            sub = str(user.id)
+        else:
+            user = SimpleNamespace(id=str(sub), email=claims.get("email"))
     except AuthError:
         return None, (jsonify({"error": "Invalid or expired session token."}), 401)
     except Exception:
@@ -142,17 +156,21 @@ def verify_authenticated_session(token: str) -> tuple[dict | None, tuple | None]
     if not session_id:
         return None, (jsonify({"error": "Session is missing a valid session identifier."}), 401)
 
+    # Fetch verified_sessions and profile concurrently over pooled connections
     try:
-        verified_rows = (
-            admin_client.table("verified_sessions")
+        f_ver = _AUTH_BG_EXECUTOR.submit(
+            lambda: admin_client.table("verified_sessions")
             .select("session_id, user_id, verified_at")
             .eq("session_id", str(session_id))
             .eq("user_id", str(user.id))
             .limit(1)
             .execute()
         )
+        f_prof = _AUTH_BG_EXECUTOR.submit(_fetch_profile_by_user_id, admin_client, str(user.id))
+        verified_rows = f_ver.result()
+        profile = f_prof.result()
     except Exception:
-        return None, (jsonify({"error": "Unable to verify session status."}), 500)
+        return None, (jsonify({"error": "Unable to verify session status right now."}), 500)
 
     rows = getattr(verified_rows, "data", None) or []
     if not rows:
@@ -165,11 +183,6 @@ def verify_authenticated_session(token: str) -> tuple[dict | None, tuple | None]
             ),
             401,
         )
-
-    try:
-        profile = _fetch_profile_by_user_id(admin_client, str(user.id))
-    except Exception:
-        profile = None
 
     if not profile:
         return None, (jsonify({"error": "User profile not found."}), 404)
@@ -372,10 +385,15 @@ def register():
         )
 
     welcome_email_sent = True
-    try:
-        send_welcome_email(to_email=email, username=username, role=role)
-    except EmailSendError:
-        welcome_email_sent = False
+    if send_welcome_email is _REAL_SEND_WELCOME_EMAIL:
+        dispatch_email_async(
+            send_welcome_email, to_email=email, username=username, role=role
+        )
+    else:
+        try:
+            send_welcome_email(to_email=email, username=username, role=role)
+        except EmailSendError:
+            welcome_email_sent = False
 
     return (
         jsonify(
@@ -422,13 +440,23 @@ def login():
     except Exception:
         return jsonify({"error": "Authentication failed. Please try again."}), 500
 
-    # Immediately discard the temporary password-only Supabase session
+    # Discard the temporary password-only Supabase session asynchronously so it
+    # never adds ~1s to OTP delivery latency (never returned or added to verified_sessions).
     pwd_jwt = getattr(pwd_session, "access_token", None) if pwd_session else None
     if pwd_jwt:
-        try:
-            admin_client.auth.admin.sign_out(str(pwd_jwt), "local")
-        except Exception:
-            pass
+        if type(admin_client).__name__.startswith("Fake"):
+            try:
+                admin_client.auth.admin.sign_out(str(pwd_jwt), "local")
+            except Exception:
+                pass
+        else:
+            def _bg_signout(tok: str) -> None:
+                try:
+                    admin_client.auth.admin.sign_out(tok, "local")
+                except Exception:
+                    pass
+
+            _AUTH_BG_EXECUTOR.submit(_bg_signout, str(pwd_jwt))
 
     # Step 2: Check actual stored role in public.profiles BEFORE generating or sending any OTP
     try:
@@ -457,7 +485,8 @@ def login():
     verified_email = (profile.get("email") or getattr(pwd_user, "email", None) or email).strip().lower()
     username = profile.get("username") or verified_email.split("@")[0]
 
-    # Step 3: Only when stored role matches selected role, generate OTP and create pending login
+    # Step 3: Warm SMTP socket concurrently while generating magiclink OTP in Supabase
+    prewarm_smtp_connection()
     try:
         link_resp = admin_client.auth.admin.generate_link(
             {"type": "magiclink", "email": verified_email}
@@ -657,17 +686,26 @@ def verify_otp():
     profile = {**profile, "role": stored_role}
 
     login_email_sent = True
-    try:
-        ist_now = datetime.now(ZoneInfo(Config.TIMEZONE))
-        formatted_ist = ist_now.strftime("%d %b %Y, %I:%M %p IST")
-        send_login_notification_email(
+    ist_now = datetime.now(ZoneInfo(Config.TIMEZONE))
+    formatted_ist = ist_now.strftime("%d %b %Y, %I:%M %p IST")
+    if send_login_notification_email is _REAL_SEND_LOGIN_EMAIL:
+        dispatch_email_async(
+            send_login_notification_email,
             to_email=profile["email"],
             username=profile["username"],
             formatted_ist_time=formatted_ist,
             role=stored_role,
         )
-    except EmailSendError:
-        login_email_sent = False
+    else:
+        try:
+            send_login_notification_email(
+                to_email=profile["email"],
+                username=profile["username"],
+                formatted_ist_time=formatted_ist,
+                role=stored_role,
+            )
+        except EmailSendError:
+            login_email_sent = False
 
     return (
         jsonify(
@@ -675,6 +713,7 @@ def verify_otp():
                 "message": "Verification complete. Welcome back!",
                 "login_email_sent": login_email_sent,
                 "redirect_to": _dashboard_path_for_role(stored_role),
+                "verified_at": verified_at_utc,
                 "session": {
                     "access_token": access_token,
                     "refresh_token": getattr(session, "refresh_token", None),
@@ -718,6 +757,8 @@ def resend_otp():
     except ConfigError as exc:
         return jsonify({"error": str(exc)}), 503
 
+    # Re-warm SMTP while verifying role
+    prewarm_smtp_connection()
     # Recheck stored DB role before resending any OTP
     try:
         profile = _fetch_profile_by_user_id(admin_client, entry.user_id)

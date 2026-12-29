@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Link, Navigate, useLocation, useNavigate } from 'react-router-dom'
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
 import {
@@ -74,21 +74,28 @@ export function LoginPage() {
   const [submitting, setSubmitting] = useState(false)
   const [resending, setResending] = useState(false)
 
-  useEffect(() => {
-    if (step !== 'otp' || expirySeconds <= 0) return undefined
-    const timer = window.setInterval(() => {
-      setExpirySeconds((prev) => Math.max(0, prev - 1))
-    }, 1000)
-    return () => window.clearInterval(timer)
-  }, [step, expirySeconds])
+  const expiryDeadlineRef = useRef(0)
+  const resendDeadlineRef = useRef(0)
 
   useEffect(() => {
-    if (step !== 'otp' || resendCooldown <= 0) return undefined
+    if (step !== 'otp') return undefined
     const timer = window.setInterval(() => {
-      setResendCooldown((prev) => Math.max(0, prev - 1))
+      const now = Date.now()
+      setExpirySeconds(Math.max(0, Math.ceil((expiryDeadlineRef.current - now) / 1000)))
+      setResendCooldown(Math.max(0, Math.ceil((resendDeadlineRef.current - now) / 1000)))
     }, 1000)
     return () => window.clearInterval(timer)
-  }, [step, resendCooldown])
+  }, [step])
+
+  const syncTimers = (expiresIn, cooldown) => {
+    const now = Date.now()
+    const expSec = Math.max(0, expiresIn ?? 300)
+    const coolSec = Math.max(0, cooldown ?? 30)
+    expiryDeadlineRef.current = now + expSec * 1000
+    resendDeadlineRef.current = now + coolSec * 1000
+    setExpirySeconds(expSec)
+    setResendCooldown(coolSec)
+  }
 
   if (isAuthenticated && dashboardPath) {
     return <Navigate to={dashboardPath} replace />
@@ -122,8 +129,7 @@ export function LoginPage() {
 
       setPendingToken(res.pending_login_token)
       setOtpTargetEmail(res.email || normalizedEmail)
-      setExpirySeconds(res.expires_in_seconds ?? 300)
-      setResendCooldown(res.resend_cooldown_seconds ?? 30)
+      syncTimers(res.expires_in_seconds ?? 300, res.resend_cooldown_seconds ?? 30)
       setRemainingAttempts(res.max_attempts ?? null)
       setOtpCode('')
       setStep('otp')
@@ -135,8 +141,7 @@ export function LoginPage() {
       if (err instanceof ApiError && err.data?.retryable && err.data?.pending_login_token) {
         setPendingToken(err.data.pending_login_token)
         setOtpTargetEmail(err.data.email || normalizedEmail)
-        setExpirySeconds(err.data.expires_in_seconds ?? 300)
-        setResendCooldown(err.data.resend_cooldown_seconds ?? 0)
+        syncTimers(err.data.expires_in_seconds ?? 300, err.data.resend_cooldown_seconds ?? 0)
         setOtpCode('')
         setStep('otp')
         setErrorMsg(err.message)
@@ -167,7 +172,7 @@ export function LoginPage() {
         pending_login_token: pendingToken,
         otp: cleanedOtp,
       })
-      setVerifiedSession(res.session, res.user)
+      setVerifiedSession(res.session, res.user, res.verified_at || null)
       const targetPath =
         res.redirect_to || getDashboardPathForRole(res.user?.role) || '/login'
       navigate(targetPath, { replace: true })
@@ -184,6 +189,7 @@ export function LoginPage() {
           err.data?.code === 'ROLE_MISMATCH' ||
           err.data?.code === 'ROLE_MISSING'
         ) {
+          resendDeadlineRef.current = 0
           setResendCooldown(0)
         }
       } else {
@@ -202,14 +208,14 @@ export function LoginPage() {
 
     try {
       const res = await authApi.resendOtp({ pending_login_token: pendingToken })
-      setExpirySeconds(res.expires_in_seconds ?? 300)
-      setResendCooldown(res.resend_cooldown_seconds ?? 30)
+      syncTimers(res.expires_in_seconds ?? 300, res.resend_cooldown_seconds ?? 30)
       setRemainingAttempts(res.max_attempts ?? null)
       setOtpCode('')
       setNotice('A fresh verification code has been sent to your email.')
       setNoticeType('success')
     } catch (err) {
       if (err instanceof ApiError && typeof err.data?.retry_after === 'number') {
+        resendDeadlineRef.current = Date.now() + err.data.retry_after * 1000
         setResendCooldown(err.data.retry_after)
       }
       setErrorMsg(err?.message || 'Could not resend verification code. Please try again.')
@@ -383,7 +389,7 @@ export function LoginPage() {
               {submitting ? (
                 <>
                   <Loader2 size={18} className="spin-icon" aria-hidden="true" />
-                  <span>Verifying &amp; Sending Code...</span>
+                  <span>Sending OTP Email...</span>
                 </>
               ) : (
                 <>

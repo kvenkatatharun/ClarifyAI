@@ -1,14 +1,36 @@
+import { Suspense, lazy } from 'react'
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom'
 import { MotionConfig, motion, useReducedMotion } from 'framer-motion'
 import { ProtectedRoute } from './components/ProtectedRoute'
 import { AuthProvider, getDashboardPathForRole, useAuth } from './context/AuthContext'
-import { DashboardPage } from './pages/DashboardPage'
-import { ForgotPasswordPage } from './pages/ForgotPasswordPage'
 import { HomePage } from './pages/HomePage'
-import { LoginPage } from './pages/LoginPage'
-import { RegisterPage } from './pages/RegisterPage'
-import { ResetPasswordPage } from './pages/ResetPasswordPage'
 import './App.css'
+
+const DashboardPage = lazy(() =>
+  import('./pages/DashboardPage').then((m) => ({ default: m.DashboardPage })),
+)
+const ForgotPasswordPage = lazy(() =>
+  import('./pages/ForgotPasswordPage').then((m) => ({ default: m.ForgotPasswordPage })),
+)
+const LoginPage = lazy(() =>
+  import('./pages/LoginPage').then((m) => ({ default: m.LoginPage })),
+)
+const RegisterPage = lazy(() =>
+  import('./pages/RegisterPage').then((m) => ({ default: m.RegisterPage })),
+)
+const ResetPasswordPage = lazy(() =>
+  import('./pages/ResetPasswordPage').then((m) => ({ default: m.ResetPasswordPage })),
+)
+
+function RouteSuspenseFallback() {
+  return (
+    <div className="route-guard-screen" role="status" aria-live="polite">
+      <div className="route-guard-card">
+        <p className="route-guard-text">Loading ClarifyAI...</p>
+      </div>
+    </div>
+  )
+}
 
 const FLOATING_BUBBLES = [
   {
@@ -156,38 +178,40 @@ export function App() {
 
             <AmbientBubbleField />
 
-            <Routes>
-              <Route path="/" element={<HomePage />} />
-              <Route path="/register" element={<RegisterPage />} />
-              <Route path="/login" element={<LoginPage />} />
-              <Route path="/forgot-password" element={<ForgotPasswordPage />} />
-              <Route path="/reset-password" element={<ResetPasswordPage />} />
-              <Route
-                path="/dashboard"
-                element={
-                  <ProtectedRoute>
-                    <RoleDashboardRedirect />
-                  </ProtectedRoute>
-                }
-              />
-              <Route
-                path="/client/dashboard"
-                element={
-                  <ProtectedRoute requiredRole="client">
-                    <DashboardPage key="client" expectedRole="client" />
-                  </ProtectedRoute>
-                }
-              />
-              <Route
-                path="/developer/dashboard"
-                element={
-                  <ProtectedRoute requiredRole="developer">
-                    <DashboardPage key="developer" expectedRole="developer" />
-                  </ProtectedRoute>
-                }
-              />
-              <Route path="*" element={<Navigate to="/" replace />} />
-            </Routes>
+            <Suspense fallback={<RouteSuspenseFallback />}>
+              <Routes>
+                <Route path="/" element={<HomePage />} />
+                <Route path="/register" element={<RegisterPage />} />
+                <Route path="/login" element={<LoginPage />} />
+                <Route path="/forgot-password" element={<ForgotPasswordPage />} />
+                <Route path="/reset-password" element={<ResetPasswordPage />} />
+                <Route
+                  path="/dashboard"
+                  element={
+                    <ProtectedRoute>
+                      <RoleDashboardRedirect />
+                    </ProtectedRoute>
+                  }
+                />
+                <Route
+                  path="/client/dashboard"
+                  element={
+                    <ProtectedRoute requiredRole="client">
+                      <DashboardPage key="client" expectedRole="client" />
+                    </ProtectedRoute>
+                  }
+                />
+                <Route
+                  path="/developer/dashboard"
+                  element={
+                    <ProtectedRoute requiredRole="developer">
+                      <DashboardPage key="developer" expectedRole="developer" />
+                    </ProtectedRoute>
+                  }
+                />
+                <Route path="*" element={<Navigate to="/" replace />} />
+              </Routes>
+            </Suspense>
           </div>
         </AuthProvider>
       </MotionConfig>

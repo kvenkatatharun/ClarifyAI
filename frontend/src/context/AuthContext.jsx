@@ -1,5 +1,5 @@
 /* eslint-disable react-refresh/only-export-components */
-import { createContext, useCallback, useContext, useEffect, useState } from 'react'
+import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react'
 import { authApi } from '../services/api'
 
 const STORAGE_KEY = 'clarifyai_verified_session'
@@ -40,29 +40,33 @@ function writeStoredSession(value) {
 
 export function AuthProvider({ children }) {
   const [sessionState, setSessionState] = useState(() => readStoredSession())
+  const [verifiedToken, setVerifiedToken] = useState(null)
   const [verifying, setVerifying] = useState(() => Boolean(readStoredSession()?.accessToken))
 
   const clearSession = useCallback(() => {
     writeStoredSession(null)
     setSessionState(null)
+    setVerifiedToken(null)
     setVerifying(false)
   }, [])
 
-  const setVerifiedSession = useCallback((session, user) => {
+  const setVerifiedSession = useCallback((session, user, verifiedAt = null) => {
     if (!session?.access_token || !user || !getDashboardPathForRole(user.role)) return
     const payload = {
       accessToken: session.access_token,
       expiresAt: session.expires_at ?? null,
       user,
+      verifiedAt: verifiedAt ?? new Date().toISOString(),
     }
     writeStoredSession(payload)
     setSessionState(payload)
+    setVerifiedToken(session.access_token)
     setVerifying(false)
   }, [])
 
   useEffect(() => {
     const token = sessionState?.accessToken
-    if (!token) {
+    if (!token || verifiedToken === token) {
       return undefined
     }
 
@@ -83,6 +87,7 @@ export function AuthProvider({ children }) {
         }
         writeStoredSession(updated)
         setSessionState(updated)
+        setVerifiedToken(token)
         setVerifying(false)
       })
       .catch((err) => {
@@ -90,6 +95,7 @@ export function AuthProvider({ children }) {
         if (err?.status === 401 || err?.status === 403 || err?.status === 404) {
           clearSession()
         } else {
+          setVerifiedToken(token)
           setVerifying(false)
         }
       })
@@ -97,7 +103,7 @@ export function AuthProvider({ children }) {
     return () => {
       cancelled = true
     }
-    // Verify once on initial mount when a stored session exists
+    // Verify once on initial mount when restoring a persisted session
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
@@ -116,19 +122,37 @@ export function AuthProvider({ children }) {
 
   const role = sessionState?.user?.role ?? null
   const dashboardPath = getDashboardPathForRole(role)
+  const accessToken = sessionState?.accessToken ?? null
+  const user = sessionState?.user ?? null
+  const verifiedAt = sessionState?.verifiedAt ?? null
 
-  const value = {
-    accessToken: sessionState?.accessToken ?? null,
-    user: sessionState?.user ?? null,
-    role,
-    dashboardPath,
-    verifiedAt: sessionState?.verifiedAt ?? null,
-    isAuthenticated: Boolean(sessionState?.accessToken && sessionState?.user && dashboardPath),
-    verifying,
-    setVerifiedSession,
-    clearSession,
-    logout,
-  }
+  const value = useMemo(
+    () => ({
+      accessToken,
+      user,
+      role,
+      dashboardPath,
+      verifiedAt,
+      isAuthenticated: Boolean(accessToken && user && dashboardPath),
+      sessionVerified: Boolean(accessToken && verifiedToken === accessToken),
+      verifying,
+      setVerifiedSession,
+      clearSession,
+      logout,
+    }),
+    [
+      accessToken,
+      user,
+      role,
+      dashboardPath,
+      verifiedAt,
+      verifiedToken,
+      verifying,
+      setVerifiedSession,
+      clearSession,
+      logout,
+    ],
+  )
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>
 }

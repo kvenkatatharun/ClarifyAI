@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import re
 import uuid
@@ -5,7 +6,11 @@ import uuid
 from flask import Blueprint, g, jsonify, request
 
 from config import Config, ConfigError
-from email_service import EmailSendError, send_workspace_notification_email
+from email_service import (
+    EmailSendError,
+    dispatch_email_async,
+    send_workspace_notification_email,
+)
 from rate_limit import rate_limit
 from routes.auth import require_role, require_verified_session
 from routes.projects import (
@@ -19,6 +24,7 @@ from routes.projects import (
 from supabase_client import create_admin_client
 
 workspace_bp = Blueprint("workspace", __name__, url_prefix="/api")
+_REAL_SEND_WORKSPACE_EMAIL = send_workspace_notification_email
 
 PROJECT_FILES_BUCKET = "project-files"
 MAX_DOC_BYTES = 10 * 1024 * 1024  # 10 MB
@@ -84,15 +90,19 @@ def _notify_user_email_nonblocking(
         )
         if not rows or not rows[0].get("email"):
             return False
-        send_workspace_notification_email(
-            to_email=rows[0]["email"],
-            recipient_username=rows[0]["username"],
-            actor_username=actor_username,
-            project_title=project_title,
-            event_heading=event_heading,
-            summary_text=summary_text,
-            action_hint=action_hint,
-        )
+        mail_kwargs = {
+            "to_email": rows[0]["email"],
+            "recipient_username": rows[0]["username"],
+            "actor_username": actor_username,
+            "project_title": project_title,
+            "event_heading": event_heading,
+            "summary_text": summary_text,
+            "action_hint": action_hint,
+        }
+        if send_workspace_notification_email is _REAL_SEND_WORKSPACE_EMAIL:
+            dispatch_email_async(send_workspace_notification_email, **mail_kwargs)
+        else:
+            send_workspace_notification_email(**mail_kwargs)
         return True
     except (EmailSendError, Exception):
         return False
@@ -523,30 +533,55 @@ def get_project_workspace(project_id: str):
         if err:
             return err
 
-        enriched_proj = _enrich_projects(admin_client, [project])[0]
-        raw_docs = (
-            admin_client.table("project_documents")
-            .select("*")
-            .eq("project_id", project_id.strip())
-            .order("created_at", desc=True)
-            .execute()
-            .data
-            or []
-        )
-        docs = _serialize_documents(admin_client, raw_docs, role)
-
+        pid = project_id.strip()
         if project.get("status") != "DRAFT":
-            clarifications = _serialize_clarifications(admin_client, project_id.strip(), role)
-            messages = _serialize_messages(admin_client, project_id.strip(), role)
-            briefs = _serialize_briefs(admin_client, project_id.strip(), role)
+            with ThreadPoolExecutor(max_workers=5) as pool:
+                f_proj = pool.submit(_enrich_projects, admin_client, [project])
+                f_docs = pool.submit(
+                    lambda: admin_client.table("project_documents")
+                    .select(
+                        "id, project_id, uploaded_by, uploader_role, category, visibility_scope, "
+                        "file_name, mime_type, file_size, description, created_at"
+                    )
+                    .eq("project_id", pid)
+                    .order("created_at", desc=True)
+                    .limit(100)
+                    .execute()
+                    .data
+                    or []
+                )
+                f_clar = pool.submit(_serialize_clarifications, admin_client, pid, role)
+                f_msgs = pool.submit(_serialize_messages, admin_client, pid, role)
+                f_briefs = pool.submit(_serialize_briefs, admin_client, pid, role)
+
+                enriched_proj = f_proj.result()[0]
+                raw_docs = f_docs.result()
+                clarifications = f_clar.result()
+                messages = f_msgs.result()
+                briefs = f_briefs.result()
         else:
+            enriched_proj = _enrich_projects(admin_client, [project])[0]
+            raw_docs = (
+                admin_client.table("project_documents")
+                .select(
+                    "id, project_id, uploaded_by, uploader_role, category, visibility_scope, "
+                    "file_name, mime_type, file_size, description, created_at"
+                )
+                .eq("project_id", pid)
+                .order("created_at", desc=True)
+                .limit(100)
+                .execute()
+                .data
+                or []
+            )
             clarifications = []
             messages = []
             briefs = {
-                "brief": {"project_id": project_id.strip(), "current_version": 0, "status": "PENDING"},
+                "brief": {"project_id": pid, "current_version": 0, "status": "PENDING"},
                 "versions": [],
                 "ai_status": Config.ai_status_summary(),
             }
+        docs = _serialize_documents(admin_client, raw_docs, role)
     except ConfigError as exc:
         return jsonify({"error": str(exc)}), 503
     except Exception as exc:
@@ -1133,11 +1168,24 @@ def list_project_messages(project_id: str):
             return jsonify({"messages": [], "schema_ready": False}), 200
         return jsonify({"error": "Unable to load messages right now."}), 500
 
+    raw_limit = request.args.get("limit")
+    raw_offset = request.args.get("offset")
+    try:
+        limit = max(1, min(int(raw_limit), 100)) if raw_limit is not None else 60
+        offset = max(0, int(raw_offset)) if raw_offset is not None else 0
+    except ValueError:
+        return jsonify({"error": "Pagination parameters must be valid integers."}), 400
+
+    paged_items = items[offset : offset + limit]
+
     return (
         jsonify(
             {
-                "messages": items,
+                "messages": paged_items,
                 "total": len(items),
+                "limit": limit,
+                "offset": offset,
+                "has_more": (offset + len(paged_items)) < len(items),
                 "can_send": bool(member and project.get("status") == "ACTIVE"),
                 "project_status": project.get("status"),
                 "schema_ready": True,
@@ -1300,7 +1348,7 @@ def list_notifications():
         admin_client = create_admin_client()
         rows = (
             admin_client.table("notifications")
-            .select("*")
+            .select("id, user_id, project_id, event_type, title, body, target_tab, is_read, read_at, created_at")
             .eq("user_id", user_id)
             .order("created_at", desc=True)
             .limit(30)

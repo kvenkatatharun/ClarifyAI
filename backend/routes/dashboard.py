@@ -1,3 +1,6 @@
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+
 from flask import Blueprint, g, jsonify
 
 from config import Config
@@ -11,6 +14,8 @@ from routes.projects import (
 from supabase_client import create_admin_client
 
 dashboard_bp = Blueprint("dashboard", __name__, url_prefix="/api")
+
+_PROJ_SUMMARY_COLS = "id, client_id, title, category, status, completion_requested_at, created_at, updated_at"
 
 
 def _developer_profile_summary(admin_client, user_id: str) -> dict:
@@ -32,6 +37,23 @@ def _developer_profile_summary(admin_client, user_id: str) -> dict:
     except Exception:
         pass
     return {"profile_completed": False, "is_listed": True}
+
+
+def _has_overdue_pending(inv_rows: list[dict]) -> bool:
+    now_dt = datetime.now(timezone.utc)
+    for row in inv_rows:
+        if row.get("status") != "PENDING":
+            continue
+        exp = row.get("expires_at")
+        if not exp:
+            continue
+        try:
+            exp_dt = datetime.fromisoformat(str(exp).replace("Z", "+00:00"))
+            if exp_dt <= now_dt:
+                return True
+        except ValueError:
+            continue
+    return False
 
 
 def _build_recent_activity(admin_client, project_rows: list[dict], limit: int = 8) -> list[dict]:
@@ -72,10 +94,27 @@ def _build_recent_activity(admin_client, project_rows: list[dict], limit: int = 
     return activity
 
 
+def _fetch_notifications_safe(admin_client, user_id: str) -> list[dict]:
+    try:
+        return (
+            admin_client.table("notifications")
+            .select("id, user_id, project_id, event_type, title, body, target_tab, is_read, created_at")
+            .eq("user_id", user_id)
+            .order("created_at", desc=True)
+            .limit(20)
+            .execute()
+            .data
+            or []
+        )
+    except Exception:
+        return []
+
+
 def _build_dashboard_payload(ctx: dict) -> dict:
     profile = ctx["profile"]
     user_id = str(profile["id"])
     role = ctx["role"]
+    notif_rows: list[dict] = []
 
     if role == "developer":
         overview = {
@@ -94,24 +133,46 @@ def _build_dashboard_payload(ctx: dict) -> dict:
         }
         try:
             admin_client = create_admin_client()
-            overview["developer_profile"] = _developer_profile_summary(admin_client, user_id)
 
-            expire_overdue_invitations(admin_client, developer_id=user_id)
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                f_dev = pool.submit(_developer_profile_summary, admin_client, user_id)
+                f_mem = pool.submit(
+                    lambda: admin_client.table("project_members")
+                    .select("project_id")
+                    .eq("developer_id", user_id)
+                    .execute()
+                    .data
+                    or []
+                )
+                f_inv = pool.submit(
+                    lambda: admin_client.table("project_invitations")
+                    .select("id, status, expires_at")
+                    .eq("developer_id", user_id)
+                    .execute()
+                    .data
+                    or []
+                )
+                f_notif = pool.submit(_fetch_notifications_safe, admin_client, user_id)
 
-            member_rows = (
-                admin_client.table("project_members")
-                .select("project_id")
-                .eq("developer_id", user_id)
-                .execute()
-                .data
-                or []
-            )
+                overview["developer_profile"] = f_dev.result()
+                member_rows = f_mem.result()
+                inv_rows = f_inv.result()
+                notif_rows = f_notif.result()
+
+            if _has_overdue_pending(inv_rows):
+                expired = expire_overdue_invitations(admin_client, developer_id=user_id)
+                expired_ids = {str(r.get("id")) for r in expired}
+                inv_rows = [
+                    {**r, "status": "EXPIRED"} if str(r.get("id")) in expired_ids else r
+                    for r in inv_rows
+                ]
+
             accepted_ids = [str(m["project_id"]) for m in member_rows]
             accepted_projects: list[dict] = []
             if accepted_ids:
                 raw_projects = (
                     admin_client.table("projects")
-                    .select("*")
+                    .select(_PROJ_SUMMARY_COLS)
                     .in_("id", accepted_ids)
                     .order("updated_at", desc=True)
                     .execute()
@@ -119,15 +180,6 @@ def _build_dashboard_payload(ctx: dict) -> dict:
                     or []
                 )
                 accepted_projects = [p for p in raw_projects if p.get("status") != "DRAFT"]
-
-            inv_rows = (
-                admin_client.table("project_invitations")
-                .select("id, status")
-                .eq("developer_id", user_id)
-                .execute()
-                .data
-                or []
-            )
 
             overview["accepted_projects"] = len(accepted_projects)
             overview["completed_projects"] = sum(
@@ -143,7 +195,12 @@ def _build_dashboard_payload(ctx: dict) -> dict:
                 1 for i in inv_rows if i.get("status") == "DECLINED"
             )
 
-            enriched_recent = _enrich_projects(admin_client, accepted_projects[:5])
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f_recent = pool.submit(_enrich_projects, admin_client, accepted_projects[:5], include_history=False)
+                f_act = pool.submit(_build_recent_activity, admin_client, accepted_projects, 8)
+                enriched_recent = f_recent.result()
+                overview["recent_activity"] = f_act.result()
+
             overview["recent_projects"] = [
                 {
                     "id": p["id"],
@@ -156,9 +213,6 @@ def _build_dashboard_payload(ctx: dict) -> dict:
                 }
                 for p in enriched_recent
             ]
-            overview["recent_activity"] = _build_recent_activity(
-                admin_client, accepted_projects, limit=8
-            )
         except Exception as exc:
             if _is_missing_schema_error(exc):
                 overview["schema_ready"] = False
@@ -177,25 +231,38 @@ def _build_dashboard_payload(ctx: dict) -> dict:
         }
         try:
             admin_client = create_admin_client()
-            expire_overdue_invitations(admin_client, client_id=user_id)
 
-            client_projects = (
-                admin_client.table("projects")
-                .select("*")
-                .eq("client_id", user_id)
-                .order("updated_at", desc=True)
-                .execute()
-                .data
-                or []
-            )
-            inv_rows = (
-                admin_client.table("project_invitations")
-                .select("id, status")
-                .eq("client_id", user_id)
-                .execute()
-                .data
-                or []
-            )
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                f_proj = pool.submit(
+                    lambda: admin_client.table("projects")
+                    .select(_PROJ_SUMMARY_COLS)
+                    .eq("client_id", user_id)
+                    .order("updated_at", desc=True)
+                    .execute()
+                    .data
+                    or []
+                )
+                f_inv = pool.submit(
+                    lambda: admin_client.table("project_invitations")
+                    .select("id, status, expires_at")
+                    .eq("client_id", user_id)
+                    .execute()
+                    .data
+                    or []
+                )
+                f_notif = pool.submit(_fetch_notifications_safe, admin_client, user_id)
+
+                client_projects = f_proj.result()
+                inv_rows = f_inv.result()
+                notif_rows = f_notif.result()
+
+            if _has_overdue_pending(inv_rows):
+                expired = expire_overdue_invitations(admin_client, client_id=user_id)
+                expired_ids = {str(r.get("id")) for r in expired}
+                inv_rows = [
+                    {**r, "status": "EXPIRED"} if str(r.get("id")) in expired_ids else r
+                    for r in inv_rows
+                ]
 
             overview["total_projects"] = len(client_projects)
             overview["active_projects"] = sum(
@@ -208,7 +275,12 @@ def _build_dashboard_payload(ctx: dict) -> dict:
                 1 for i in inv_rows if i.get("status") == "PENDING"
             )
 
-            enriched_recent = _enrich_projects(admin_client, client_projects[:5])
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f_recent = pool.submit(_enrich_projects, admin_client, client_projects[:5], include_history=False)
+                f_act = pool.submit(_build_recent_activity, admin_client, client_projects, 8)
+                enriched_recent = f_recent.result()
+                overview["recent_activity"] = f_act.result()
+
             overview["recent_projects"] = [
                 {
                     "id": p["id"],
@@ -223,30 +295,12 @@ def _build_dashboard_payload(ctx: dict) -> dict:
                 }
                 for p in enriched_recent
             ]
-            overview["recent_activity"] = _build_recent_activity(
-                admin_client, client_projects, limit=8
-            )
         except Exception as exc:
             if _is_missing_schema_error(exc):
                 overview["schema_ready"] = False
 
-    unread_notifications = 0
-    try:
-        admin_client = create_admin_client()
-        notif_rows = (
-            admin_client.table("notifications")
-            .select("id")
-            .eq("user_id", user_id)
-            .eq("is_read", False)
-            .execute()
-            .data
-            or []
-        )
-        unread_notifications = len(notif_rows)
-    except Exception:
-        unread_notifications = 0
-
-    overview["unread_notifications"] = unread_notifications
+    overview["unread_notifications"] = sum(1 for r in notif_rows if not r.get("is_read"))
+    overview["recent_notifications"] = notif_rows
 
     return {
         "welcome_message": f"Welcome back, {profile['username']}!",

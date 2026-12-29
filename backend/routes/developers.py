@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 import re
 from urllib.parse import urlparse
 import uuid
@@ -130,66 +131,98 @@ def _create_signed_avatar_url(admin_client, avatar_path: str | None) -> str | No
         return None
 
 
-def _fetch_developer_bundle(admin_client, developer_ids: list[str]) -> dict[str, dict]:
-    """Fetch normalized developer tables for the given user_ids."""
+def _fetch_developer_bundle(
+    admin_client,
+    developer_ids: list[str],
+    *,
+    include_experience: bool = True,
+) -> dict[str, dict]:
+    """Fetch normalized developer tables concurrently for the given user_ids."""
     if not developer_ids:
         return {}
 
-    profiles_rows = (
-        admin_client.table("developer_profiles")
-        .select(
-            "user_id, headline, about, experience_level, specialization, tools, "
-            "avatar_path, is_listed, visibility_settings, created_at, updated_at"
+    def q_profiles():
+        return (
+            admin_client.table("developer_profiles")
+            .select(
+                "user_id, headline, about, experience_level, specialization, tools, "
+                "avatar_path, is_listed, visibility_settings, created_at, updated_at"
+            )
+            .in_("user_id", developer_ids)
+            .execute()
+            .data
+            or []
         )
-        .in_("user_id", developer_ids)
-        .execute()
-        .data
-        or []
-    )
-    langs_rows = (
-        admin_client.table("developer_languages")
-        .select("developer_id, name")
-        .in_("developer_id", developer_ids)
-        .execute()
-        .data
-        or []
-    )
-    fws_rows = (
-        admin_client.table("developer_frameworks")
-        .select("developer_id, name")
-        .in_("developer_id", developer_ids)
-        .execute()
-        .data
-        or []
-    )
-    skills_rows = (
-        admin_client.table("developer_skills")
-        .select("developer_id, name")
-        .in_("developer_id", developer_ids)
-        .execute()
-        .data
-        or []
-    )
-    exp_rows = (
-        admin_client.table("developer_experience")
-        .select(
-            "id, developer_id, project_name, description, technologies, "
-            "role, outcome, link_url, sort_order"
+
+    def q_langs():
+        return (
+            admin_client.table("developer_languages")
+            .select("developer_id, name")
+            .in_("developer_id", developer_ids)
+            .execute()
+            .data
+            or []
         )
-        .in_("developer_id", developer_ids)
-        .order("sort_order")
-        .execute()
-        .data
-        or []
-    )
-    links_rows = (
-        admin_client.table("developer_portfolio_links")
-        .select("developer_id, platform, url")
-        .in_("developer_id", developer_ids)
-        .execute()
-        .data
-        or []
-    )
+
+    def q_fws():
+        return (
+            admin_client.table("developer_frameworks")
+            .select("developer_id, name")
+            .in_("developer_id", developer_ids)
+            .execute()
+            .data
+            or []
+        )
+
+    def q_skills():
+        return (
+            admin_client.table("developer_skills")
+            .select("developer_id, name")
+            .in_("developer_id", developer_ids)
+            .execute()
+            .data
+            or []
+        )
+
+    def q_exp():
+        if not include_experience:
+            return []
+        return (
+            admin_client.table("developer_experience")
+            .select(
+                "id, developer_id, project_name, description, technologies, "
+                "role, outcome, link_url, sort_order"
+            )
+            .in_("developer_id", developer_ids)
+            .order("sort_order")
+            .execute()
+            .data
+            or []
+        )
+
+    def q_links():
+        return (
+            admin_client.table("developer_portfolio_links")
+            .select("developer_id, platform, url")
+            .in_("developer_id", developer_ids)
+            .execute()
+            .data
+            or []
+        )
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        f_prof = pool.submit(q_profiles)
+        f_lang = pool.submit(q_langs)
+        f_fw = pool.submit(q_fws)
+        f_skill = pool.submit(q_skills)
+        f_exp = pool.submit(q_exp)
+        f_links = pool.submit(q_links)
+        profiles_rows = f_prof.result()
+        langs_rows = f_lang.result()
+        fws_rows = f_fw.result()
+        skills_rows = f_skill.result()
+        exp_rows = f_exp.result()
+        links_rows = f_links.result()
 
     bundle: dict[str, dict] = {}
     for uid in developer_ids:
@@ -290,6 +323,7 @@ def _build_public_developer_view(
     dev_data: dict,
     include_full: bool = False,
     completed_count: int | None = None,
+    avatar_url_override: str | None = None,
 ) -> dict:
     """
     Build a strictly privacy-safe public developer object.
@@ -298,11 +332,12 @@ def _build_public_developer_view(
     dp = dev_data.get("profile") or {}
     vis = _normalize_visibility(dp.get("visibility_settings"))
 
-    avatar_url = (
-        _create_signed_avatar_url(admin_client, dp.get("avatar_path"))
-        if vis["avatar"] and dp.get("avatar_path")
-        else None
-    )
+    if not vis["avatar"] or not dp.get("avatar_path"):
+        avatar_url = None
+    elif avatar_url_override is not None:
+        avatar_url = avatar_url_override or None
+    else:
+        avatar_url = _create_signed_avatar_url(admin_client, dp.get("avatar_path"))
     headline = (dp.get("headline") or "") if vis["headline"] else ""
     about = (dp.get("about") or "") if vis["about"] else ""
     experience_level = (dp.get("experience_level") or "") if vis["experience_level"] else ""
@@ -359,6 +394,7 @@ def _build_own_developer_response(admin_client, base_profile: dict, dev_data: di
     vis = _normalize_visibility(dp.get("visibility_settings"))
     avatar_url = _create_signed_avatar_url(admin_client, dp.get("avatar_path"))
 
+    completed_count = _completed_projects_count(admin_client, str(base_profile["id"]))
     editable = {
         "username": base_profile.get("username", ""),
         "headline": dp.get("headline", ""),
@@ -379,12 +415,19 @@ def _build_own_developer_response(admin_client, base_profile: dict, dev_data: di
         "visibility_settings": vis,
         "profile_exists": exists,
         "stats": {
-            "completed_projects": _completed_projects_count(admin_client, str(base_profile["id"])),
+            "completed_projects": completed_count,
         },
     }
 
     public_preview = (
-        _build_public_developer_view(admin_client, base_profile, dev_data, include_full=True)
+        _build_public_developer_view(
+            admin_client,
+            base_profile,
+            dev_data,
+            include_full=True,
+            completed_count=completed_count,
+            avatar_url_override=avatar_url or "",
+        )
         if editable["is_listed"]
         else None
     )
@@ -806,8 +849,23 @@ def list_public_developers():
             or []
         )
         dev_ids = [str(u["id"]) for u in dev_users]
-        bundle = _fetch_developer_bundle(admin_client, dev_ids)
-        completed_map = _completed_projects_count_map(admin_client, dev_ids)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_bundle = pool.submit(_fetch_developer_bundle, admin_client, dev_ids, include_experience=False)
+            f_counts = pool.submit(_completed_projects_count_map, admin_client, dev_ids)
+            bundle = f_bundle.result()
+            completed_map = f_counts.result()
+
+        # Batch sign visible avatars concurrently rather than sequentially inside card build loop
+        avatar_tasks: dict[str, object] = {}
+        with ThreadPoolExecutor(max_workers=6) as avatar_pool:
+            for uid in dev_ids:
+                dp = (bundle.get(uid) or {}).get("profile") or {}
+                vis = _normalize_visibility(dp.get("visibility_settings"))
+                if dp.get("is_listed", True) and vis["avatar"] and dp.get("avatar_path"):
+                    avatar_tasks[uid] = avatar_pool.submit(
+                        _create_signed_avatar_url, admin_client, dp["avatar_path"]
+                    )
+            avatar_urls = {uid: (fut.result() or "") for uid, fut in avatar_tasks.items()}
     except ConfigError as exc:
         return jsonify({"error": str(exc)}), 503
     except Exception as exc:
@@ -848,6 +906,7 @@ def list_public_developers():
             dev_data,
             include_full=False,
             completed_count=completed_map.get(uid, 0),
+            avatar_url_override=avatar_urls.get(uid, ""),
         )
 
         for item in public_card["languages"]:
@@ -885,11 +944,24 @@ def list_public_developers():
 
         public_cards.append(public_card)
 
+    raw_limit = request.args.get("limit")
+    raw_offset = request.args.get("offset")
+    try:
+        limit = max(1, min(int(raw_limit), 100)) if raw_limit is not None else 50
+        offset = max(0, int(raw_offset)) if raw_offset is not None else 0
+    except ValueError:
+        return jsonify({"error": "Pagination parameters must be valid integers."}), 400
+
+    paged_cards = public_cards[offset : offset + limit]
+
     return (
         jsonify(
             {
-                "developers": public_cards,
+                "developers": paged_cards,
                 "total": len(public_cards),
+                "limit": limit,
+                "offset": offset,
+                "has_more": (offset + len(paged_cards)) < len(public_cards),
                 "schema_ready": True,
                 "filters": {
                     "languages": sorted(avail_langs, key=str.lower),

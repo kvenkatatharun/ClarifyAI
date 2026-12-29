@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import threading
+import time
 import uuid
 from zoneinfo import ZoneInfo
 
@@ -28,6 +29,18 @@ AI_JOB_TIMEOUT_SECONDS = 240
 _EXECUTOR = ThreadPoolExecutor(max_workers=3, thread_name_prefix="clarifyai-ai")
 _RUNTIME_LOCK = threading.Lock()
 _ACTIVE_FUTURES: dict[str, object] = {}
+_GEMINI_HTTP_LOCK = threading.Lock()
+_GEMINI_HTTP_CLIENT: httpx.Client | None = None
+
+
+def _get_gemini_http_client() -> httpx.Client:
+    global _GEMINI_HTTP_CLIENT
+    with _GEMINI_HTTP_LOCK:
+        if _GEMINI_HTTP_CLIENT is None or _GEMINI_HTTP_CLIENT.is_closed:
+            _GEMINI_HTTP_CLIENT = httpx.Client(
+                timeout=httpx.Timeout(Config.AI_TIMEOUT_SECONDS, connect=15.0)
+            )
+        return _GEMINI_HTTP_CLIENT
 
 STOPWORDS = {
     "the", "and", "for", "with", "that", "this", "from", "will", "should", "must",
@@ -155,47 +168,64 @@ def _extract_document_text(file_name: str, mime_type: str, raw_bytes: bytes) -> 
 
 
 def assemble_project_context(admin_client, project_id: str, based_on_report: dict | None = None) -> dict:
-    """Gather all client-originated text, clarification answers, chat & readable docs cleanly."""
-    proj = (
-        admin_client.table("projects")
-        .select("*")
-        .eq("id", project_id)
-        .limit(1)
-        .execute()
-        .data[0]
-    )
-    member = (
-        admin_client.table("project_members")
-        .select("*")
-        .eq("project_id", project_id)
-        .limit(1)
-        .execute()
-        .data
-    )
+    """Gather all client-originated text, clarification answers, chat & readable docs concurrently."""
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        f_proj = pool.submit(
+            lambda: admin_client.table("projects").select("*").eq("id", project_id).limit(1).execute().data[0]
+        )
+        f_mem = pool.submit(
+            lambda: admin_client.table("project_members").select("developer_id").eq("project_id", project_id).limit(1).execute().data or []
+        )
+        f_clars = pool.submit(
+            lambda: admin_client.table("clarifications")
+            .select("id, question_text, context_note, status, created_at")
+            .eq("project_id", project_id)
+            .order("created_at", desc=False)
+            .execute()
+            .data
+            or []
+        )
+        f_ans = pool.submit(
+            lambda: admin_client.table("clarification_answers")
+            .select("id, clarification_id, answer_text, created_at")
+            .eq("project_id", project_id)
+            .order("created_at", desc=False)
+            .execute()
+            .data
+            or []
+        )
+        f_msgs = pool.submit(
+            lambda: admin_client.table("project_messages")
+            .select("id, sender_id, message_type, body, created_at")
+            .eq("project_id", project_id)
+            .order("created_at", desc=False)
+            .execute()
+            .data
+            or []
+        )
+        f_docs = pool.submit(
+            lambda: admin_client.table("project_documents")
+            .select("id, file_name, mime_type, storage_path, category, visibility_scope, uploader_role")
+            .eq("project_id", project_id)
+            .order("created_at", desc=False)
+            .execute()
+            .data
+            or []
+        )
+
+        proj = f_proj.result()
+        member = f_mem.result()
+        clars = f_clars.result()
+        answers = f_ans.result()
+        msgs = f_msgs.result()
+        docs = f_docs.result()
+
     dev_id = str(member[0]["developer_id"]) if member else None
     user_map = _fetch_usernames_map(
         admin_client,
         {str(proj["client_id"])} | ({dev_id} if dev_id else set()),
     )
 
-    clars = (
-        admin_client.table("clarifications")
-        .select("*")
-        .eq("project_id", project_id)
-        .order("created_at", desc=False)
-        .execute()
-        .data
-        or []
-    )
-    answers = (
-        admin_client.table("clarification_answers")
-        .select("*")
-        .eq("project_id", project_id)
-        .order("created_at", desc=False)
-        .execute()
-        .data
-        or []
-    )
     answers_by_clar: dict[str, list[dict]] = {}
     for a in answers:
         answers_by_clar.setdefault(str(a["clarification_id"]), []).append(a)
@@ -205,33 +235,21 @@ def assemble_project_context(admin_client, project_id: str, based_on_report: dic
     for c in clars:
         cid = str(c["id"])
         ans_list = [
-            {
-                "answer_text": a.get("answer_text") or "",
-                "created_at": a.get("created_at"),
-            }
+            {"answer_text": (a.get("answer_text") or "").strip()}
             for a in answers_by_clar.get(cid, [])
+            if (a.get("answer_text") or "").strip()
         ]
         for a in ans_list:
-            if a["answer_text"].strip():
-                client_answer_segments.append(a["answer_text"].strip())
+            client_answer_segments.append(a["answer_text"])
         clarification_threads.append(
             {
-                "question_text": c.get("question_text") or "",
-                "context_note": c.get("context_note") or "",
+                "question_text": (c.get("question_text") or "").strip(),
+                "context_note": (c.get("context_note") or "").strip(),
                 "status": c.get("status") or "OPEN",
                 "client_answers": ans_list,
             }
         )
 
-    msgs = (
-        admin_client.table("project_messages")
-        .select("*")
-        .eq("project_id", project_id)
-        .order("created_at", desc=False)
-        .execute()
-        .data
-        or []
-    )
     client_chat_segments: list[str] = []
     chat_history: list[dict] = []
     for m in msgs:
@@ -240,20 +258,14 @@ def assemble_project_context(admin_client, project_id: str, based_on_report: dic
         sender_id = str(m.get("sender_id") or "")
         sender_role = "client" if sender_id == str(proj["client_id"]) else "developer"
         body = (m.get("body") or "").strip()
-        if sender_role == "client" and body:
+        if not body:
+            continue
+        if sender_role == "client":
             client_chat_segments.append(body)
-        if body:
-            chat_history.append({"sender_role": sender_role, "body": body[:2000], "created_at": m.get("created_at")})
+        chat_history.append({"sender_role": sender_role, "body": body[:1600]})
 
-    docs = (
-        admin_client.table("project_documents")
-        .select("*")
-        .eq("project_id", project_id)
-        .order("created_at", desc=False)
-        .execute()
-        .data
-        or []
-    )
+    # Keep only the most recent relevant chat exchanges to avoid bloated token payloads
+    chat_history = chat_history[-25:]
     readable_documents: list[dict] = []
     unreadable_documents: list[dict] = []
     doc_text_segments: list[str] = []
@@ -587,6 +599,21 @@ def validate_and_ground_ai_payload(
     return {"title": title, "summary": summary, "structured_content": structured}, suggested_questions
 
 
+def _compact_previous_report(prev: dict | None) -> dict | None:
+    if not prev:
+        return None
+    sc = prev.get("structured_content") or {}
+    return {
+        "version": prev.get("version_number"),
+        "title": prev.get("title"),
+        "summary": prev.get("summary"),
+        "missing_information": sc.get("missing_information") or [],
+        "conflicting_requirements": sc.get("conflicting_requirements") or [],
+        "ambiguous_statements": sc.get("ambiguous_statements") or [],
+        "unresolved_items": sc.get("unresolved_items") or [],
+    }
+
+
 def _build_gemini_prompts(context: dict, run_mode: str) -> tuple[str, str]:
     system_instruction = (
         "You are ClarifyAI's Senior Requirements Analysis Assistant. "
@@ -603,8 +630,10 @@ def _build_gemini_prompts(context: dict, run_mode: str) -> tuple[str, str]:
         "   - Use `AI_SUGGESTION` with `evidence: \"\"` for EVERY helpful addition, best practice, or feature "
         "the client did NOT explicitly request (for example: festival offers, product search, online payment when not requested, "
         "or non-functional benchmarks). Never mark AI recommendations as CLIENT_CONFIRMED.\n"
-        "4. If uploaded files appear under <unreadable_documents>, state clearly that their contents could not be read and require human review. Never guess their content.\n"
-        "5. Output ONLY valid JSON matching the exact requested keys."
+        "4. Preserve specific project names, exclusions, numeric rules, and currencies (like ₹) accurately in `summary`.\n"
+        "5. Never silently erase or auto-resolve contradictory client statements: report contradictions under `conflicting_requirements` and unclear points under `ambiguous_statements`.\n"
+        "6. If uploaded files appear under <unreadable_documents>, state clearly that their contents could not be read and require human review. Never guess their content.\n"
+        "7. Output ONLY valid JSON matching the exact requested keys."
     )
 
     proj = context["project"]
@@ -628,15 +657,7 @@ def _build_gemini_prompts(context: dict, run_mode: str) -> tuple[str, str]:
             for d in context["readable_documents"]
         ],
         "unreadable_documents": context["unreadable_documents"],
-        "previous_report": (
-            {
-                "version": context["based_on_report"].get("version_number"),
-                "title": context["based_on_report"].get("title"),
-                "structured_content": context["based_on_report"].get("structured_content"),
-            }
-            if context.get("based_on_report")
-            else None
-        ),
+        "previous_report": _compact_previous_report(context.get("based_on_report")),
     }
 
     if run_mode == "FINAL_BRIEF":
@@ -688,7 +709,7 @@ Return valid JSON with EXACTLY these keys:
         f"Mode: {run_mode}\n"
         f"{schema_guide}\n"
         "<client_project_data>\n"
-        f"{json.dumps(data_payload, ensure_ascii=False, indent=2)}\n"
+        f"{json.dumps(data_payload, ensure_ascii=False, separators=(',', ':'))}\n"
         "</client_project_data>"
     )
     return system_instruction, user_prompt
@@ -707,24 +728,45 @@ def call_gemini_structured_json(system_instruction: str, user_prompt: str) -> di
         "Content-Type": "application/json",
         "x-goog-api-key": Config.AI_API_KEY,
     }
+    gen_config: dict = {
+        "temperature": 0.15,
+        "responseMimeType": "application/json",
+    }
+    if Config.AI_THINKING_BUDGET >= 0:
+        gen_config["thinkingConfig"] = {"thinkingBudget": Config.AI_THINKING_BUDGET}
+
     body = {
         "systemInstruction": {"parts": [{"text": system_instruction}]},
         "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
-        "generationConfig": {
-            "temperature": 0.15,
-            "responseMimeType": "application/json",
-        },
+        "generationConfig": gen_config,
     }
 
-    try:
-        with httpx.Client(timeout=httpx.Timeout(Config.AI_TIMEOUT_SECONDS, connect=15.0)) as client:
-            resp = client.post(url, headers=headers, json=body)
-    except httpx.TimeoutException as exc:
-        raise AiTimeoutError(
-            f"Gemini request timed out after {Config.AI_TIMEOUT_SECONDS}s. Please retry."
-        ) from exc
-    except httpx.HTTPError as exc:
-        raise AiServiceError("PROVIDER_NETWORK_ERROR", "Unable to connect to the Gemini API service.") from exc
+    client = _get_gemini_http_client()
+    resp = None
+    for attempt in range(2):
+        try:
+            resp = client.post(
+                url,
+                headers=headers,
+                json=body,
+                timeout=httpx.Timeout(Config.AI_TIMEOUT_SECONDS, connect=15.0),
+            )
+        except httpx.TimeoutException as exc:
+            raise AiTimeoutError(
+                f"Gemini request timed out after {Config.AI_TIMEOUT_SECONDS}s. Please retry."
+            ) from exc
+        except httpx.HTTPError as exc:
+            if attempt == 0:
+                time.sleep(1.5)
+                continue
+            raise AiServiceError("PROVIDER_NETWORK_ERROR", "Unable to connect to the Gemini API service.") from exc
+
+        if resp.status_code in {502, 503} and attempt == 0:
+            time.sleep(2.0)
+            continue
+        break
+
+    assert resp is not None
 
     if resp.status_code == 429:
         retry_after = 60
@@ -749,7 +791,11 @@ def call_gemini_structured_json(system_instruction: str, user_prompt: str) -> di
         envelope = resp.json()
         candidates = envelope.get("candidates") or []
         parts = (candidates[0].get("content") or {}).get("parts") or []
-        raw_text = "".join(str(p.get("text") or "") for p in parts).strip()
+        # Exclude internal thought parts if returned by thinking models
+        text_parts = [str(p.get("text") or "") for p in parts if not p.get("thought")]
+        if not text_parts:
+            text_parts = [str(p.get("text") or "") for p in parts]
+        raw_text = "".join(text_parts).strip()
         if raw_text.startswith("```"):
             raw_text = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_text, flags=re.IGNORECASE | re.DOTALL).strip()
         parsed = json.loads(raw_text)

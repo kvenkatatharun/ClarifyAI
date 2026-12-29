@@ -754,6 +754,15 @@
   .ws-chat-msg {
     max-width: 96%;
   }
+
+  .ws-chat-composer__bar label {
+    width: 100%;
+    overflow: hidden;
+  }
+
+  .ws-chat-composer__bar input[type='file'] {
+    max-width: 100%;
+  }
 }
 
 /* Phase 5 AI Analysis, Evidence Badges & Brief Confirmation */

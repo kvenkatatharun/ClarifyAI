@@ -11,7 +11,11 @@ from ai_service import (
     submit_background_ai_run,
 )
 from config import Config, ConfigError
-from email_service import EmailSendError, send_workspace_notification_email
+from email_service import (
+    EmailSendError,
+    dispatch_email_async,
+    send_workspace_notification_email,
+)
 from rate_limit import rate_limit
 from routes.auth import require_role, require_verified_session
 from routes.projects import (
@@ -24,6 +28,7 @@ from routes.workspace import _require_project_participant
 from supabase_client import create_admin_client
 
 ai_bp = Blueprint("ai_analysis", __name__, url_prefix="/api")
+_REAL_SEND_AI_EMAIL = send_workspace_notification_email
 
 ALLOWED_RUN_MODES = {"INITIAL_ANALYSIS", "REANALYSIS", "FINAL_BRIEF"}
 
@@ -67,15 +72,19 @@ def _send_email_safe(
         )
         if not rows or not rows[0].get("email"):
             return False
-        send_workspace_notification_email(
-            to_email=rows[0]["email"],
-            recipient_username=rows[0]["username"],
-            actor_username=actor_username,
-            project_title=project_title,
-            event_heading=event_heading,
-            summary_text=summary_text,
-            action_hint=action_hint,
-        )
+        mail_kwargs = {
+            "to_email": rows[0]["email"],
+            "recipient_username": rows[0]["username"],
+            "actor_username": actor_username,
+            "project_title": project_title,
+            "event_heading": event_heading,
+            "summary_text": summary_text,
+            "action_hint": action_hint,
+        }
+        if send_workspace_notification_email is _REAL_SEND_AI_EMAIL:
+            dispatch_email_async(send_workspace_notification_email, **mail_kwargs)
+        else:
+            send_workspace_notification_email(**mail_kwargs)
         return True
     except (EmailSendError, Exception):
         return False
