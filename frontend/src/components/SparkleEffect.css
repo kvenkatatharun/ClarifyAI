@@ -1,0 +1,42 @@
+.sparkle-effect-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: visible;
+  z-index: 6;
+}
+
+.sparkle-burst-origin {
+  position: absolute;
+  width: 0;
+  height: 0;
+  transform: translate(-50%, -50%);
+}
+
+.sparkle-burst-ring {
+  position: absolute;
+  left: -18px;
+  top: -18px;
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  border: 1.5px solid rgba(242, 166, 90, 0.72);
+  box-shadow: 0 0 14px rgba(242, 166, 90, 0.45);
+}
+
+.sparkle-particle {
+  position: absolute;
+  left: 0;
+  top: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transform: translate(-50%, -50%);
+  filter: drop-shadow(0 0 6px rgba(242, 166, 90, 0.5));
+}
+
+.sparkle-dot {
+  display: block;
+  border-radius: 50%;
+  box-shadow: 0 0 8px rgba(23, 58, 104, 0.25);
+}

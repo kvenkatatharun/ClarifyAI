@@ -1,0 +1,1506 @@
+import { useCallback, useEffect, useState } from 'react'
+import { motion, useReducedMotion } from 'framer-motion'
+import {
+  AlertCircle,
+  BrainCircuit,
+  Calendar,
+  CheckCircle2,
+  CornerDownRight,
+  Download,
+  FileCheck2,
+  FileText,
+  HelpCircle,
+  History,
+  Info,
+  Loader2,
+  MessageSquare,
+  Paperclip,
+  Send,
+  ShieldCheck,
+  Sparkles,
+  Upload,
+  X,
+} from 'lucide-react'
+import { SparkleEffect } from '../SparkleEffect'
+import { ApiError, authApi } from '../../services/api'
+import { useSparkleBursts } from '../../shared/useSparkleBursts'
+import './ProjectsPanels.css'
+
+function formatIst(iso) {
+  if (!iso) return '—'
+  try {
+    return new Intl.DateTimeFormat('en-IN', {
+      timeZone: 'Asia/Kolkata',
+      dateStyle: 'medium',
+      timeStyle: 'short',
+    }).format(new Date(iso))
+  } catch {
+    return iso
+  }
+}
+
+function formatBytes(bytes) {
+  if (!bytes || bytes < 1024) return `${bytes || 0} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+}
+
+function useCollaborativeProjects(accessToken, role, lockedProject) {
+  const [projects, setProjects] = useState(() => (lockedProject ? [lockedProject] : []))
+  const [selectedId, setSelectedId] = useState(() => lockedProject?.id || '')
+  const [loadingProjects, setLoadingProjects] = useState(() => !lockedProject)
+  const [projectsSchemaMissing, setProjectsSchemaMissing] = useState(false)
+  const [projectsError, setProjectsError] = useState('')
+
+  useEffect(() => {
+    if (lockedProject) return undefined
+    let active = true
+    authApi
+      .listProjects(accessToken, { sort: 'updated_desc' })
+      .then((res) => {
+        if (!active) return
+        setProjectsSchemaMissing(res.schema_ready === false)
+        const all = res.projects || []
+        const collaborative = all.filter(
+          (p) => p.status !== 'DRAFT' && (role === 'developer' || Boolean(p.assigned_developer)),
+        )
+        setProjects(collaborative)
+        setSelectedId((prev) =>
+          collaborative.some((c) => c.id === prev) ? prev : collaborative[0]?.id || '',
+        )
+        setLoadingProjects(false)
+      })
+      .catch((err) => {
+        if (!active) return
+        if (err instanceof ApiError && err.data?.code === 'SCHEMA_MISSING') {
+          setProjectsSchemaMissing(true)
+        }
+        setProjectsError(err?.message || 'Unable to load projects.')
+        setLoadingProjects(false)
+      })
+    return () => {
+      active = false
+    }
+  }, [accessToken, role, lockedProject])
+
+  const activeProject = lockedProject || projects.find((p) => p.id === selectedId) || null
+  return {
+    projects,
+    selectedId: activeProject?.id || '',
+    setSelectedId,
+    activeProject,
+    loadingProjects,
+    projectsSchemaMissing,
+    projectsError,
+  }
+}
+
+export function ProjectDocumentsWidget({
+  accessToken,
+  projectId,
+  canUpload = true,
+  initialDocuments = null,
+  onUpdated,
+}) {
+  const [docs, setDocs] = useState(() => initialDocuments || [])
+  const [loading, setLoading] = useState(() => initialDocuments === null)
+  const [schemaMissing, setSchemaMissing] = useState(false)
+  const [errorMsg, setErrorMsg] = useState('')
+  const [noticeMsg, setNoticeMsg] = useState('')
+  const [uploading, setUploading] = useState(false)
+  const [downloadingId, setDownloadingId] = useState('')
+  const [selectedFile, setSelectedFile] = useState(null)
+  const [category, setCategory] = useState('REQUIREMENT_DOC')
+  const [description, setDescription] = useState('')
+
+  useEffect(() => {
+    if (initialDocuments !== null || !projectId) return undefined
+    let active = true
+    authApi
+      .listProjectDocuments(accessToken, projectId)
+      .then((res) => {
+        if (!active) return
+        setDocs(res.documents || [])
+        setSchemaMissing(res.schema_ready === false)
+        setLoading(false)
+      })
+      .catch((err) => {
+        if (!active) return
+        if (err instanceof ApiError && err.data?.code === 'SCHEMA_MISSING') {
+          setSchemaMissing(true)
+        }
+        setErrorMsg(err?.message || 'Unable to load documents.')
+        setLoading(false)
+      })
+    return () => {
+      active = false
+    }
+  }, [accessToken, projectId, initialDocuments])
+
+  const refreshDocs = async () => {
+    const res = await authApi.listProjectDocuments(accessToken, projectId)
+    setDocs(res.documents || [])
+  }
+
+  const handleUpload = async (e) => {
+    e.preventDefault()
+    if (!selectedFile || uploading) return
+    setUploading(true)
+    setErrorMsg('')
+    setNoticeMsg('')
+    try {
+      const res = await authApi.uploadProjectDocument(
+        accessToken,
+        projectId,
+        selectedFile,
+        category,
+        description,
+      )
+      setSelectedFile(null)
+      setDescription('')
+      setNoticeMsg(res.message || 'Document uploaded securely.')
+      await refreshDocs()
+      onUpdated?.()
+    } catch (err) {
+      setErrorMsg(err?.message || 'Unable to upload document.')
+    } finally {
+      setUploading(false)
+    }
+  }
+
+  const handleDownload = async (docId) => {
+    if (downloadingId) return
+    setDownloadingId(docId)
+    setErrorMsg('')
+    try {
+      const res = await authApi.getDocumentDownload(accessToken, projectId, docId)
+      if (res.download_url) {
+        window.open(res.download_url, '_blank', 'noopener,noreferrer')
+      }
+    } catch (err) {
+      setErrorMsg(err?.message || 'Unable to authorize document download.')
+    } finally {
+      setDownloadingId('')
+    }
+  }
+
+  return (
+    <div className="proj-wrap">
+      {errorMsg && (
+        <div className="auth-alert auth-alert--error" role="alert">
+          <AlertCircle size={18} className="auth-alert__icon" aria-hidden="true" />
+          <span>{errorMsg}</span>
+        </div>
+      )}
+      {noticeMsg && (
+        <div className="auth-alert auth-alert--success" role="status">
+          <CheckCircle2 size={18} className="auth-alert__icon" aria-hidden="true" />
+          <span>{noticeMsg}</span>
+        </div>
+      )}
+
+      {canUpload && !schemaMissing && (
+        <form className="ws-doc-upload-card" onSubmit={handleUpload}>
+          <div className="ws-doc-upload-row">
+            <input
+              type="file"
+              className="dev-input"
+              aria-label="Choose project document"
+              accept=".pdf,.docx,.txt,.md,.png,.jpg,.jpeg,.webp"
+              onChange={(e) => setSelectedFile(e.target.files?.[0] || null)}
+              disabled={uploading}
+            />
+            <select
+              className="dev-input dev-select-sm"
+              value={category}
+              onChange={(e) => setCategory(e.target.value)}
+              aria-label="Document category"
+              disabled={uploading}
+            >
+              <option value="REQUIREMENT_DOC">Requirement Doc</option>
+              <option value="CLARIFICATION_SUPPORT">Clarification Support</option>
+              <option value="GENERAL">General File</option>
+            </select>
+            <button
+              type="submit"
+              className="btn-bubble btn-bubble--navy dev-card-btn"
+              disabled={!selectedFile || uploading}
+            >
+              {uploading ? (
+                <>
+                  <Loader2 size={14} className="spin-icon" aria-hidden="true" />
+                  <span>Uploading...</span>
+                </>
+              ) : (
+                <>
+                  <Upload size={14} aria-hidden="true" />
+                  <span>Upload</span>
+                </>
+              )}
+            </button>
+          </div>
+          <input
+            type="text"
+            className="dev-input"
+            placeholder="Optional note about this document (PDF, DOCX, TXT, MD, PNG, JPG, WebP — max 10 MB)..."
+            value={description}
+            onChange={(e) => setDescription(e.target.value)}
+            maxLength={280}
+            disabled={uploading}
+          />
+        </form>
+      )}
+
+      {schemaMissing ? (
+        <div className="dash-empty-box">
+          <ShieldCheck size={24} aria-hidden="true" />
+          <strong>Phase 4 Migration Required</strong>
+          <p>Run the Phase 4 SQL migration to enable private project document storage.</p>
+        </div>
+      ) : loading ? (
+        <div className="dash-loading-card" role="status">
+          <Loader2 size={20} className="spin-icon" aria-hidden="true" />
+          <span>Loading private documents...</span>
+        </div>
+      ) : docs.length === 0 ? (
+        <div className="dash-empty-box">
+          <FileText size={24} aria-hidden="true" />
+          <strong>No documents yet</strong>
+          <p>Uploaded requirement specifications and supporting files stay private to this project.</p>
+        </div>
+      ) : (
+        <div className="ws-doc-list">
+          {docs.map((doc) => (
+            <div key={doc.id} className="ws-doc-row">
+              <div className="ws-doc-row__info">
+                <span className="ws-doc-row__icon" aria-hidden="true">
+                  <FileText size={18} />
+                </span>
+                <div className="ws-doc-row__meta">
+                  <strong>{doc.file_name}</strong>
+                  <small>
+                    {doc.category} • {formatBytes(doc.file_size)} • By {doc.uploaded_by_username} (
+                    {doc.uploader_role}) • {formatIst(doc.created_at)}
+                  </small>
+                  {doc.description && <small>{doc.description}</small>}
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn-bubble btn-bubble--outline dev-card-btn"
+                onClick={() => handleDownload(doc.id)}
+                disabled={downloadingId === doc.id}
+              >
+                <Download size={14} aria-hidden="true" />
+                <span>{downloadingId === doc.id ? 'Signing...' : 'Download'}</span>
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
+
+export function ClarificationsSection({ accessToken, role, lockedProject = null, onUpdated }) {
+  const shouldReduceMotion = useReducedMotion()
+  const isDeveloper = role === 'developer'
+  const {
+    projects,
+    selectedId,
+    setSelectedId,
+    activeProject,
+    loadingProjects,
+    projectsSchemaMissing,
+    projectsError,
+  } = useCollaborativeProjects(accessToken, role, lockedProject)
+
+  const [items, setItems] = useState([])
+  const [loading, setLoading] = useState(() => Boolean(lockedProject?.id))
+  const [schemaMissing, setSchemaMissing] = useState(false)
+  const [errorMsg, setErrorMsg] = useState('')
+  const [noticeMsg, setNoticeMsg] = useState('')
+
+  const [questionText, setQuestionText] = useState('')
+  const [contextNote, setContextNote] = useState('')
+  const [followUpOf, setFollowUpOf] = useState('')
+  const [submittingQuestion, setSubmittingQuestion] = useState(false)
+
+  const [answerDrafts, setAnswerDrafts] = useState({})
+  const [answerFiles, setAnswerFiles] = useState({})
+  const [submittingAnswerId, setSubmittingAnswerId] = useState('')
+  const [resolvingId, setResolvingId] = useState('')
+  const [downloadingDocId, setDownloadingDocId] = useState('')
+
+  const effectiveProjectId = lockedProject?.id || selectedId
+
+  useEffect(() => {
+    if (!effectiveProjectId) return undefined
+    let active = true
+    authApi
+      .listClarifications(accessToken, effectiveProjectId)
+      .then((res) => {
+        if (!active) return
+        setItems(res.clarifications || [])
+        setSchemaMissing(res.schema_ready === false)
+        setLoading(false)
+      })
+      .catch((err) => {
+        if (!active) return
+        if (err instanceof ApiError && err.data?.code === 'SCHEMA_MISSING') {
+          setSchemaMissing(true)
+        }
+        setErrorMsg(err?.message || 'Unable to load clarifications.')
+        setLoading(false)
+      })
+    return () => {
+      active = false
+    }
+  }, [accessToken, effectiveProjectId])
+
+  const reloadClarifications = useCallback(async () => {
+    if (!effectiveProjectId) return
+    const res = await authApi.listClarifications(accessToken, effectiveProjectId)
+    setItems(res.clarifications || [])
+  }, [accessToken, effectiveProjectId])
+
+  const handleAskQuestion = async (e) => {
+    e.preventDefault()
+    if (!effectiveProjectId || submittingQuestion) return
+    setSubmittingQuestion(true)
+    setErrorMsg('')
+    setNoticeMsg('')
+    try {
+      const res = await authApi.createClarification(accessToken, effectiveProjectId, {
+        question_text: questionText,
+        context_note: contextNote,
+        follow_up_of: followUpOf || null,
+      })
+      setQuestionText('')
+      setContextNote('')
+      setFollowUpOf('')
+      setNoticeMsg(res.message || 'Clarification question sent.')
+      await reloadClarifications()
+      onUpdated?.()
+    } catch (err) {
+      setErrorMsg(err?.message || 'Unable to send clarification question.')
+    } finally {
+      setSubmittingQuestion(false)
+    }
+  }
+
+  const handleAnswer = async (clarId, e) => {
+    e.preventDefault()
+    if (!effectiveProjectId || submittingAnswerId) return
+    const text = answerDrafts[clarId] || ''
+    const file = answerFiles[clarId] || null
+    setSubmittingAnswerId(clarId)
+    setErrorMsg('')
+    setNoticeMsg('')
+    try {
+      const res = await authApi.answerClarification(accessToken, effectiveProjectId, clarId, {
+        answer_text: text,
+        file,
+      })
+      setAnswerDrafts((prev) => ({ ...prev, [clarId]: '' }))
+      setAnswerFiles((prev) => ({ ...prev, [clarId]: null }))
+      setNoticeMsg(res.message || 'Answer submitted.')
+      await reloadClarifications()
+      onUpdated?.()
+    } catch (err) {
+      setErrorMsg(err?.message || 'Unable to submit answer.')
+    } finally {
+      setSubmittingAnswerId('')
+    }
+  }
+
+  const handleResolve = async (clarId) => {
+    if (!effectiveProjectId || resolvingId) return
+    setResolvingId(clarId)
+    setErrorMsg('')
+    setNoticeMsg('')
+    try {
+      const res = await authApi.resolveClarification(accessToken, effectiveProjectId, clarId)
+      setNoticeMsg(res.message || 'Clarification marked resolved.')
+      await reloadClarifications()
+      onUpdated?.()
+    } catch (err) {
+      setErrorMsg(err?.message || 'Unable to resolve clarification.')
+    } finally {
+      setResolvingId('')
+    }
+  }
+
+  const handleDownloadSupporting = async (docId) => {
+    if (downloadingDocId) return
+    setDownloadingDocId(docId)
+    try {
+      const res = await authApi.getDocumentDownload(accessToken, effectiveProjectId, docId)
+      if (res.download_url) {
+        window.open(res.download_url, '_blank', 'noopener,noreferrer')
+      }
+    } catch (err) {
+      setErrorMsg(err?.message || 'Unable to open document.')
+    } finally {
+      setDownloadingDocId('')
+    }
+  }
+
+  const isActiveProj = activeProject?.status === 'ACTIVE'
+
+  return (
+    <motion.section
+      className={!lockedProject ? 'dash-panel proj-wrap' : 'proj-wrap'}
+      initial={shouldReduceMotion ? { opacity: 0 } : { opacity: 0, y: 10 }}
+      animate={shouldReduceMotion ? { opacity: 1 } : { opacity: 1, y: 0 }}
+      transition={{ duration: 0.3 }}
+      aria-labelledby="clarifications-heading"
+    >
+      {!lockedProject && (
+        <div className="dash-panel__head">
+          <div className="dash-panel__title-group">
+            <span className="dash-panel__icon" aria-hidden="true">
+              <HelpCircle size={20} />
+            </span>
+            <div>
+              <h2 id="clarifications-heading" className="dash-panel__title">
+                Clarifications
+              </h2>
+              <p className="dash-panel__subtitle">
+                {isDeveloper
+                  ? 'Review original client requirements, send clarification questions, ask follow-ups, and track answers.'
+                  : 'Review developer questions, submit clear requirement answers, and attach supporting documents.'}
+              </p>
+            </div>
+          </div>
+          <span className="dash-planned-pill">AI Suggestions: Phase 5</span>
+        </div>
+      )}
+
+      {!lockedProject && !loadingProjects && projects.length > 0 && (
+        <div className="ws-selector-bar">
+          <label htmlFor="clar-project-select" className="ws-selector-bar__label">
+            Active Project
+          </label>
+          <select
+            id="clar-project-select"
+            className="dev-input ws-selector-bar__select"
+            value={effectiveProjectId}
+            onChange={(e) => {
+              setErrorMsg('')
+              setLoading(true)
+              setSelectedId(e.target.value)
+            }}
+          >
+            {projects.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.title} ({p.status})
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
+
+      {(projectsError || errorMsg) && (
+        <div className="auth-alert auth-alert--error" role="alert">
+          <AlertCircle size={18} className="auth-alert__icon" aria-hidden="true" />
+          <span>{errorMsg || projectsError}</span>
+        </div>
+      )}
+      {noticeMsg && (
+        <div className="auth-alert auth-alert--success" role="status">
+          <CheckCircle2 size={18} className="auth-alert__icon" aria-hidden="true" />
+          <span>{noticeMsg}</span>
+        </div>
+      )}
+
+      {projectsSchemaMissing || schemaMissing ? (
+        <div className="dash-empty-box">
+          <ShieldCheck size={24} aria-hidden="true" />
+          <strong>Phase 4 Migration Required</strong>
+          <p>Run the Phase 4 SQL migration in Supabase SQL Editor to enable clarifications.</p>
+        </div>
+      ) : loadingProjects ? (
+        <div className="dash-loading-card" role="status">
+          <Loader2 size={20} className="spin-icon" aria-hidden="true" />
+          <span>Loading collaborative projects...</span>
+        </div>
+      ) : !activeProject ? (
+        <div className="dash-empty-box">
+          <HelpCircle size={26} aria-hidden="true" />
+          <strong>No collaborative projects yet</strong>
+          <p>
+            {isDeveloper
+              ? 'Accept an invitation from Incoming Invitations to open clarifications.'
+              : 'Clarifications open once a developer accepts your ACTIVE project invitation.'}
+          </p>
+        </div>
+      ) : (
+        <>
+          <div className="proj-detail-box">
+            <h5>Original Request Summary — {activeProject.title}</h5>
+            <p>{activeProject.description}</p>
+          </div>
+
+          {isDeveloper && (
+            <div className="proj-planned-strip">
+              <span>
+                <strong>AI-Suggested Questions &amp; Conflict Detection:</strong> Developer-reviewed
+                AI suggestions unlock in Phase 5.
+              </span>
+              <span className="dash-planned-pill">AI service coming soon</span>
+            </div>
+          )}
+
+          {isDeveloper && isActiveProj && (
+            <form className="ws-doc-upload-card" onSubmit={handleAskQuestion}>
+              <div className="dash-panel__head" style={{ marginBottom: 0 }}>
+                <strong style={{ color: 'var(--navy)' }}>
+                  {followUpOf ? 'Draft Follow-Up Question' : 'Send Clarification Question to Client'}
+                </strong>
+                {followUpOf && (
+                  <button
+                    type="button"
+                    className="proj-tab-btn"
+                    onClick={() => setFollowUpOf('')}
+                  >
+                    Clear Follow-Up
+                  </button>
+                )}
+              </div>
+              <textarea
+                rows={3}
+                className="dev-input dev-textarea"
+                placeholder="Ask a specific question about unclear scope, edge cases, integrations, or acceptance criteria..."
+                value={questionText}
+                onChange={(e) => setQuestionText(e.target.value)}
+                maxLength={2000}
+                disabled={submittingQuestion}
+              />
+              <input
+                type="text"
+                className="dev-input"
+                placeholder="Optional context note referencing the client's original requirement..."
+                value={contextNote}
+                onChange={(e) => setContextNote(e.target.value)}
+                maxLength={1500}
+                disabled={submittingQuestion}
+              />
+              <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                <button
+                  type="submit"
+                  className="btn-bubble btn-bubble--navy"
+                  disabled={submittingQuestion || questionText.trim().length < 5}
+                >
+                  <Send size={14} aria-hidden="true" />
+                  <span>{submittingQuestion ? 'Sending...' : 'Send Question'}</span>
+                </button>
+              </div>
+            </form>
+          )}
+
+          {loading ? (
+            <div className="dash-loading-card" role="status">
+              <Loader2 size={20} className="spin-icon" aria-hidden="true" />
+              <span>Loading clarification threads...</span>
+            </div>
+          ) : items.length === 0 ? (
+            <div className="dash-empty-box">
+              <HelpCircle size={24} aria-hidden="true" />
+              <strong>No clarification questions yet</strong>
+              <p>
+                {isDeveloper
+                  ? 'Ask your first clarification question above to remove requirement ambiguities.'
+                  : 'Questions sent by your accepted developer will appear here.'}
+              </p>
+            </div>
+          ) : (
+            <div className="ws-clar-list">
+              {items.map((clar) => (
+                <article key={clar.id} className="ws-clar-card">
+                  <div className="ws-clar-card__head">
+                    <div>
+                      <p className="ws-clar-question">{clar.question_text}</p>
+                      <small style={{ color: 'var(--text-muted)' }}>
+                        Asked by {clar.created_by_username} • {formatIst(clar.created_at)}
+                        {clar.follow_up_of ? ' • Follow-up question' : ''}
+                      </small>
+                    </div>
+                    <span
+                      className={`proj-status-pill ${
+                        clar.status === 'RESOLVED'
+                          ? 'proj-status-pill--completed'
+                          : clar.status === 'ANSWERED'
+                            ? 'proj-status-pill--active'
+                            : 'proj-status-pill--draft'
+                      }`}
+                    >
+                      {clar.status}
+                    </span>
+                  </div>
+
+                  {clar.context_note && (
+                    <div className="proj-detail-box">
+                      <h5>Context</h5>
+                      <p>{clar.context_note}</p>
+                    </div>
+                  )}
+
+                  {clar.answers?.length > 0 && (
+                    <div className="ws-clar-answers">
+                      {clar.answers.map((ans) => (
+                        <div key={ans.id} className="ws-clar-answer-item">
+                          <div className="ws-chat-msg__head">
+                            <strong>{ans.answered_by_username} (Client)</strong>
+                            <span>{formatIst(ans.created_at)}</span>
+                          </div>
+                          <p>{ans.answer_text}</p>
+                          {ans.document && (
+                            <div className="ws-chat-attachment" style={{ marginTop: 8 }}>
+                              <span>
+                                <Paperclip
+                                  size={13}
+                                  style={{ display: 'inline', marginRight: 5 }}
+                                  aria-hidden="true"
+                                />
+                                {ans.document.file_name} ({formatBytes(ans.document.file_size)})
+                              </span>
+                              <button
+                                type="button"
+                                className="proj-tab-btn"
+                                onClick={() => handleDownloadSupporting(ans.document.id)}
+                                disabled={downloadingDocId === ans.document.id}
+                              >
+                                Download
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {!isDeveloper && isActiveProj && clar.status !== 'RESOLVED' && (
+                    <form
+                      className="dev-form"
+                      onSubmit={(e) => handleAnswer(clar.id, e)}
+                      style={{ marginTop: 4 }}
+                    >
+                      <textarea
+                        rows={2}
+                        className="dev-input dev-textarea"
+                        placeholder="Write your clarification answer..."
+                        value={answerDrafts[clar.id] || ''}
+                        onChange={(e) =>
+                          setAnswerDrafts((prev) => ({ ...prev, [clar.id]: e.target.value }))
+                        }
+                        maxLength={3000}
+                        disabled={submittingAnswerId === clar.id}
+                      />
+                      <div className="ws-chat-composer__bar">
+                        <label style={{ fontSize: '0.82rem', color: 'var(--text-muted)' }}>
+                          <Paperclip
+                            size={13}
+                            style={{ display: 'inline', marginRight: 4 }}
+                            aria-hidden="true"
+                          />
+                          Optional supporting doc:{' '}
+                          <input
+                            type="file"
+                            accept=".pdf,.docx,.txt,.md,.png,.jpg,.jpeg,.webp"
+                            onChange={(e) =>
+                              setAnswerFiles((prev) => ({
+                                ...prev,
+                                [clar.id]: e.target.files?.[0] || null,
+                              }))
+                            }
+                            disabled={submittingAnswerId === clar.id}
+                          />
+                        </label>
+                        <button
+                          type="submit"
+                          className="btn-bubble btn-bubble--navy dev-card-btn"
+                          disabled={
+                            submittingAnswerId === clar.id ||
+                            (answerDrafts[clar.id] || '').trim().length < 2
+                          }
+                        >
+                          <Send size={14} aria-hidden="true" />
+                          <span>
+                            {submittingAnswerId === clar.id ? 'Submitting...' : 'Submit Answer'}
+                          </span>
+                        </button>
+                      </div>
+                    </form>
+                  )}
+
+                  {isDeveloper && isActiveProj && clar.status !== 'RESOLVED' && (
+                    <div className="proj-inv-card__actions">
+                      <button
+                        type="button"
+                        className="btn-bubble btn-bubble--outline dev-card-btn"
+                        onClick={() => setFollowUpOf(clar.id)}
+                      >
+                        <CornerDownRight size={14} aria-hidden="true" />
+                        <span>Ask Follow-Up</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="proj-btn-success"
+                        onClick={() => handleResolve(clar.id)}
+                        disabled={resolvingId === clar.id}
+                      >
+                        <CheckCircle2 size={14} aria-hidden="true" />
+                        <span>
+                          {resolvingId === clar.id ? 'Resolving...' : 'Mark Resolved'}
+                        </span>
+                      </button>
+                    </div>
+                  )}
+                </article>
+              ))}
+            </div>
+          )}
+        </>
+      )}
+    </motion.section>
+  )
+}
+
+export function MessagesSection({ accessToken, role, lockedProject = null, onUpdated }) {
+  const shouldReduceMotion = useReducedMotion()
+  const { bursts, triggerBurst } = useSparkleBursts()
+  const {
+    projects,
+    selectedId,
+    setSelectedId,
+    activeProject,
+    loadingProjects,
+    projectsSchemaMissing,
+    projectsError,
+  } = useCollaborativeProjects(accessToken, role, lockedProject)
+
+  const [messages, setMessages] = useState([])
+  const [canSend, setCanSend] = useState(false)
+  const [loading, setLoading] = useState(() => Boolean(lockedProject?.id))
+  const [schemaMissing, setSchemaMissing] = useState(false)
+  const [errorMsg, setErrorMsg] = useState('')
+  const [body, setBody] = useState('')
+  const [file, setFile] = useState(null)
+  const [sending, setSending] = useState(false)
+  const [downloadingId, setDownloadingId] = useState('')
+
+  const effectiveProjectId = lockedProject?.id || selectedId
+
+  useEffect(() => {
+    if (!effectiveProjectId) return undefined
+    let active = true
+    authApi
+      .listMessages(accessToken, effectiveProjectId)
+      .then((res) => {
+        if (!active) return
+        setMessages(res.messages || [])
+        setCanSend(Boolean(res.can_send))
+        setSchemaMissing(res.schema_ready === false)
+        setLoading(false)
+      })
+      .catch((err) => {
+        if (!active) return
+        if (err instanceof ApiError && err.data?.code === 'SCHEMA_MISSING') {
+          setSchemaMissing(true)
+        }
+        setErrorMsg(err?.message || 'Unable to load project chat.')
+        setLoading(false)
+      })
+    return () => {
+      active = false
+    }
+  }, [accessToken, effectiveProjectId])
+
+  const handleSend = async (e) => {
+    e.preventDefault()
+    if (!effectiveProjectId || sending || (!body.trim() && !file)) return
+    triggerBurst(e)
+    setSending(true)
+    setErrorMsg('')
+    try {
+      await authApi.sendMessage(accessToken, effectiveProjectId, { body: body.trim(), file })
+      setBody('')
+      setFile(null)
+      const res = await authApi.listMessages(accessToken, effectiveProjectId)
+      setMessages(res.messages || [])
+      onUpdated?.()
+    } catch (err) {
+      setErrorMsg(err?.message || 'Unable to send message.')
+    } finally {
+      setSending(false)
+    }
+  }
+
+  const handleDownloadAttachment = async (docId) => {
+    if (downloadingId) return
+    setDownloadingId(docId)
+    try {
+      const res = await authApi.getDocumentDownload(accessToken, effectiveProjectId, docId)
+      if (res.download_url) {
+        window.open(res.download_url, '_blank', 'noopener,noreferrer')
+      }
+    } catch (err) {
+      setErrorMsg(err?.message || 'Unable to open attachment.')
+    } finally {
+      setDownloadingId('')
+    }
+  }
+
+  return (
+    <motion.section
+      className={!lockedProject ? 'dash-panel proj-wrap' : 'proj-wrap'}
+      initial={shouldReduceMotion ? { opacity: 0 } : { opacity: 0, y: 10 }}
+      animate={shouldReduceMotion ? { opacity: 1 } : { opacity: 1, y: 0 }}
+      transition={{ duration: 0.3 }}
+      aria-labelledby="messages-heading"
+    >
+      {!lockedProject && (
+        <div className="dash-panel__head">
+          <div className="dash-panel__title-group">
+            <span className="dash-panel__icon" aria-hidden="true">
+              <MessageSquare size={20} />
+            </span>
+            <div>
+              <h2 id="messages-heading" className="dash-panel__title">
+                Project Messages
+              </h2>
+              <p className="dash-panel__subtitle">
+                Unified client–developer project chat supporting text messages and permitted PDF or
+                document attachments.
+              </p>
+            </div>
+          </div>
+          <span className="dash-role-pill">Encrypted Transit &amp; Private Storage</span>
+        </div>
+      )}
+
+      {!lockedProject && !loadingProjects && projects.length > 0 && (
+        <div className="ws-selector-bar">
+          <label htmlFor="msg-project-select" className="ws-selector-bar__label">
+            Project Chat
+          </label>
+          <select
+            id="msg-project-select"
+            className="dev-input ws-selector-bar__select"
+            value={effectiveProjectId}
+            onChange={(e) => {
+              setErrorMsg('')
+              setLoading(true)
+              setSelectedId(e.target.value)
+            }}
+          >
+            {projects.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.title} — {role === 'client' ? p.assigned_developer?.username : p.client?.username}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
+
+      {(projectsError || errorMsg) && (
+        <div className="auth-alert auth-alert--error" role="alert">
+          <AlertCircle size={18} className="auth-alert__icon" aria-hidden="true" />
+          <span>{errorMsg || projectsError}</span>
+        </div>
+      )}
+
+      {projectsSchemaMissing || schemaMissing ? (
+        <div className="dash-empty-box">
+          <ShieldCheck size={24} aria-hidden="true" />
+          <strong>Phase 4 Migration Required</strong>
+          <p>Run the Phase 4 SQL migration in Supabase SQL Editor to enable project chat.</p>
+        </div>
+      ) : loadingProjects ? (
+        <div className="dash-loading-card" role="status">
+          <Loader2 size={20} className="spin-icon" aria-hidden="true" />
+          <span>Loading project chat rooms...</span>
+        </div>
+      ) : !activeProject ? (
+        <div className="dash-empty-box">
+          <MessageSquare size={26} aria-hidden="true" />
+          <strong>No active project chats yet</strong>
+          <p>Project chat opens as soon as a developer accepts an invitation.</p>
+        </div>
+      ) : (
+        <div className="ws-chat-shell">
+          <div className="ws-chat-thread" aria-live="polite">
+            {loading ? (
+              <div className="dash-loading-card">
+                <Loader2 size={20} className="spin-icon" aria-hidden="true" />
+                <span>Loading messages...</span>
+              </div>
+            ) : messages.length === 0 ? (
+              <div className="dash-empty-box" style={{ background: '#ffffff' }}>
+                <MessageSquare size={24} aria-hidden="true" />
+                <strong>No messages yet</strong>
+                <p>Start collaborating by sending a message or attaching a requirement document.</p>
+              </div>
+            ) : (
+              messages.map((m) => {
+                const isMine = m.sender_role === role
+                return (
+                  <div
+                    key={m.id}
+                    className={`ws-chat-msg ${isMine ? 'ws-chat-msg--mine' : ''}`}
+                  >
+                    <div className="ws-chat-msg__head">
+                      <strong>
+                        {m.sender_username} ({(m.sender_role || '').toUpperCase()})
+                      </strong>
+                      <span>{formatIst(m.created_at)}</span>
+                    </div>
+                    {m.body && <p className="ws-chat-msg__body">{m.body}</p>}
+                    {m.report_version && (
+                      <div className="proj-completion-flag">
+                        <span>Report Version v{m.report_version}</span>
+                      </div>
+                    )}
+                    {m.attachment && (
+                      <div className="ws-chat-attachment">
+                        <span>
+                          <Paperclip
+                            size={14}
+                            style={{ display: 'inline', marginRight: 5 }}
+                            aria-hidden="true"
+                          />
+                          {m.attachment.file_name} ({formatBytes(m.attachment.file_size)})
+                        </span>
+                        <button
+                          type="button"
+                          className="btn-bubble btn-bubble--outline dev-card-btn"
+                          style={{ padding: '5px 12px' }}
+                          onClick={() => handleDownloadAttachment(m.attachment.id)}
+                          disabled={downloadingId === m.attachment.id}
+                        >
+                          <Download size={13} aria-hidden="true" />
+                          <span>
+                            {downloadingId === m.attachment.id ? 'Opening...' : 'Preview / Download'}
+                          </span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )
+              })
+            )}
+          </div>
+
+          {canSend ? (
+            <form className="ws-chat-composer" onSubmit={handleSend}>
+              <textarea
+                rows={2}
+                className="dev-input dev-textarea"
+                placeholder="Write a message to your project partner..."
+                value={body}
+                onChange={(e) => setBody(e.target.value)}
+                maxLength={4000}
+                disabled={sending}
+              />
+              <div className="ws-chat-composer__bar">
+                <label style={{ fontSize: '0.82rem', color: 'var(--text-muted)' }}>
+                  <Paperclip
+                    size={14}
+                    style={{ display: 'inline', marginRight: 4 }}
+                    aria-hidden="true"
+                  />
+                  Attach PDF/Doc/Image (max 10 MB):{' '}
+                  <input
+                    type="file"
+                    accept=".pdf,.docx,.txt,.md,.png,.jpg,.jpeg,.webp"
+                    onChange={(e) => setFile(e.target.files?.[0] || null)}
+                    disabled={sending}
+                  />
+                </label>
+                <button
+                  type="submit"
+                  className="btn-bubble btn-bubble--navy btn-sparkle-host"
+                  disabled={sending || (!body.trim() && !file)}
+                >
+                  <SparkleEffect bursts={bursts} />
+                  <Sparkles size={15} aria-hidden="true" />
+                  <span>{sending ? 'Sending...' : 'Send Message'}</span>
+                </button>
+              </div>
+            </form>
+          ) : (
+            <div className="proj-planned-strip">
+              <span>
+                Project status is <strong>{activeProject.status}</strong>. Message history remains
+                available in read-only mode.
+              </span>
+            </div>
+          )}
+        </div>
+      )}
+    </motion.section>
+  )
+}
+
+export function BriefsSection({ accessToken, role, lockedProject = null, onUpdated }) {
+  const shouldReduceMotion = useReducedMotion()
+  const {
+    projects,
+    selectedId,
+    setSelectedId,
+    activeProject,
+    loadingProjects,
+    projectsSchemaMissing,
+    projectsError,
+  } = useCollaborativeProjects(accessToken, role, lockedProject)
+
+  const [briefsData, setBriefsData] = useState(null)
+  const [loading, setLoading] = useState(() => Boolean(lockedProject?.id))
+  const [schemaMissing, setSchemaMissing] = useState(false)
+  const [errorMsg, setErrorMsg] = useState('')
+  const [downloadingId, setDownloadingId] = useState('')
+
+  const effectiveProjectId = lockedProject?.id || selectedId
+
+  useEffect(() => {
+    if (!effectiveProjectId) return undefined
+    let active = true
+    authApi
+      .getProjectBriefs(accessToken, effectiveProjectId)
+      .then((res) => {
+        if (!active) return
+        setBriefsData(res)
+        setSchemaMissing(res.schema_ready === false)
+        setLoading(false)
+      })
+      .catch((err) => {
+        if (!active) return
+        if (err instanceof ApiError && err.data?.code === 'SCHEMA_MISSING') {
+          setSchemaMissing(true)
+        }
+        setErrorMsg(err?.message || 'Unable to load project briefs.')
+        setLoading(false)
+      })
+    return () => {
+      active = false
+    }
+  }, [accessToken, effectiveProjectId])
+
+  const handleDownloadVersionDoc = async (docId) => {
+    if (downloadingId || !docId) return
+    setDownloadingId(docId)
+    try {
+      const res = await authApi.getDocumentDownload(accessToken, effectiveProjectId, docId)
+      if (res.download_url) {
+        window.open(res.download_url, '_blank', 'noopener,noreferrer')
+      }
+    } catch (err) {
+      setErrorMsg(err?.message || 'Unable to download brief PDF.')
+    } finally {
+      setDownloadingId('')
+    }
+  }
+
+  return (
+    <motion.section
+      className={!lockedProject ? 'dash-panel proj-wrap' : 'proj-wrap'}
+      initial={shouldReduceMotion ? { opacity: 0 } : { opacity: 0, y: 10 }}
+      animate={shouldReduceMotion ? { opacity: 1 } : { opacity: 1, y: 0 }}
+      transition={{ duration: 0.3 }}
+      aria-labelledby="briefs-heading"
+    >
+      {!lockedProject && (
+        <div className="dash-panel__head">
+          <div className="dash-panel__title-group">
+            <span className="dash-panel__icon" aria-hidden="true">
+              <FileCheck2 size={20} />
+            </span>
+            <div>
+              <h2 id="briefs-heading" className="dash-panel__title">
+                Project Briefs &amp; Documents
+              </h2>
+              <p className="dash-panel__subtitle">
+                Immutable version-ready repository for approved project reports, final briefs, and
+                private project documents.
+              </p>
+            </div>
+          </div>
+          <span className="dash-planned-pill">AI PDF Generation: Phase 5</span>
+        </div>
+      )}
+
+      {!lockedProject && !loadingProjects && projects.length > 0 && (
+        <div className="ws-selector-bar">
+          <label htmlFor="brief-project-select" className="ws-selector-bar__label">
+            Select Project
+          </label>
+          <select
+            id="brief-project-select"
+            className="dev-input ws-selector-bar__select"
+            value={effectiveProjectId}
+            onChange={(e) => {
+              setErrorMsg('')
+              setLoading(true)
+              setSelectedId(e.target.value)
+            }}
+          >
+            {projects.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.title} ({p.status})
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
+
+      {(projectsError || errorMsg) && (
+        <div className="auth-alert auth-alert--error" role="alert">
+          <AlertCircle size={18} className="auth-alert__icon" aria-hidden="true" />
+          <span>{errorMsg || projectsError}</span>
+        </div>
+      )}
+
+      {projectsSchemaMissing || schemaMissing ? (
+        <div className="dash-empty-box">
+          <ShieldCheck size={24} aria-hidden="true" />
+          <strong>Phase 4 Migration Required</strong>
+          <p>Run the Phase 4 SQL migration to initialize versioned project briefs and documents.</p>
+        </div>
+      ) : loadingProjects ? (
+        <div className="dash-loading-card" role="status">
+          <Loader2 size={20} className="spin-icon" aria-hidden="true" />
+          <span>Loading collaborative projects...</span>
+        </div>
+      ) : !activeProject ? (
+        <div className="dash-empty-box">
+          <FileCheck2 size={26} aria-hidden="true" />
+          <strong>No project briefs yet</strong>
+          <p>Project briefs and shared documents appear once collaboration begins on a project.</p>
+        </div>
+      ) : (
+        <>
+          <div className="ws-doc-list">
+            <h4 style={{ margin: '4px 0', color: 'var(--navy)' }}>
+              Approved Briefs &amp; Report Versions
+            </h4>
+            {loading ? (
+              <div className="dash-loading-card">
+                <Loader2 size={20} className="spin-icon" aria-hidden="true" />
+                <span>Checking version history...</span>
+              </div>
+            ) : (briefsData?.versions || []).length === 0 ? (
+              <div className="dash-empty-box">
+                <BrainCircuit size={24} aria-hidden="true" />
+                <strong>No published reports or final briefs yet</strong>
+                <p>
+                  {briefsData?.ai_status?.message || 'AI service coming soon'} — Phase 5 will
+                  publish immutable analysis PDFs and final briefs into this version history.
+                </p>
+              </div>
+            ) : (
+              briefsData.versions.map((ver) => (
+                <div key={ver.id} className="ws-brief-card">
+                  <div>
+                    <div className="dev-modal-badges" style={{ marginBottom: 6 }}>
+                      <span className="dash-role-pill dash-role-pill--sm">
+                        v{ver.version_number}
+                      </span>
+                      <span className="dev-chip dev-chip--orange">{ver.kind}</span>
+                    </div>
+                    <strong style={{ color: 'var(--navy)' }}>{ver.title}</strong>
+                    {ver.summary && <p className="dev-hint">{ver.summary}</p>}
+                    <small style={{ color: 'var(--text-muted)' }}>
+                      Published: {formatIst(ver.approved_at || ver.created_at)}
+                    </small>
+                  </div>
+                  {ver.document_id && (
+                    <button
+                      type="button"
+                      className="btn-bubble btn-bubble--outline dev-card-btn"
+                      onClick={() => handleDownloadVersionDoc(ver.document_id)}
+                      disabled={downloadingId === ver.document_id}
+                    >
+                      <Download size={14} aria-hidden="true" />
+                      <span>Download PDF</span>
+                    </button>
+                  )}
+                </div>
+              ))
+            )}
+          </div>
+
+          <div style={{ marginTop: 8 }}>
+            <h4 style={{ margin: '0 0 10px', color: 'var(--navy)' }}>
+              Shared Project Documents
+            </h4>
+            <ProjectDocumentsWidget
+              key={effectiveProjectId}
+              accessToken={accessToken}
+              projectId={effectiveProjectId}
+              canUpload={activeProject.status === 'ACTIVE'}
+              onUpdated={onUpdated}
+            />
+          </div>
+        </>
+      )}
+    </motion.section>
+  )
+}
+
+export function SharedWorkspaceModal({ accessToken, role, projectId, onClose, onUpdated }) {
+  const [subTab, setSubTab] = useState('overview')
+  const [workspace, setWorkspace] = useState(null)
+  const [loading, setLoading] = useState(true)
+  const [errorMsg, setErrorMsg] = useState('')
+
+  useEffect(() => {
+    let active = true
+    authApi
+      .getProjectWorkspace(accessToken, projectId)
+      .then((res) => {
+        if (!active) return
+        setWorkspace(res)
+        setLoading(false)
+      })
+      .catch((err) => {
+        if (!active) return
+        setErrorMsg(err?.message || 'Unable to load project workspace.')
+        setLoading(false)
+      })
+    return () => {
+      active = false
+    }
+  }, [accessToken, projectId])
+
+  const refreshWorkspace = () => {
+    authApi.getProjectWorkspace(accessToken, projectId).then(setWorkspace).catch(() => {})
+    onUpdated?.()
+  }
+
+  const project = workspace?.project
+  const collaborationOpen = workspace?.collaboration_open
+
+  return (
+    <div
+      className="dev-modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="shared-ws-title"
+      onClick={onClose}
+    >
+      <div
+        className="dev-modal-card"
+        style={{ maxWidth: 920 }}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="dev-modal-head">
+          <div>
+            <h3 id="shared-ws-title" className="dev-modal-title">
+              {project ? `${project.title} — Shared Workspace` : 'Shared Project Workspace'}
+            </h3>
+            {project && (
+              <div className="dev-modal-badges" style={{ marginTop: 6 }}>
+                <span className={`proj-status-pill proj-status-pill--${project.status.toLowerCase()}`}>
+                  {project.status}
+                </span>
+                <span className="dev-chip dev-chip--orange">{project.category || 'General'}</span>
+                <span className="dev-chip dev-chip--blue">
+                  Client: {project.client?.username}
+                </span>
+                <span className="dev-chip">
+                  Developer: {project.assigned_developer?.username || 'Awaiting Acceptance'}
+                </span>
+              </div>
+            )}
+          </div>
+          <button
+            type="button"
+            className="dash-icon-btn"
+            onClick={onClose}
+            aria-label="Close workspace"
+          >
+            <X size={18} aria-hidden="true" />
+          </button>
+        </div>
+
+        <div className="dev-modal-body">
+          {loading ? (
+            <div className="dash-loading-card">
+              <Loader2 size={22} className="spin-icon" aria-hidden="true" />
+              <span>Loading shared project workspace...</span>
+            </div>
+          ) : errorMsg ? (
+            <div className="auth-alert auth-alert--error" role="alert">
+              <AlertCircle size={18} className="auth-alert__icon" aria-hidden="true" />
+              <span>{errorMsg}</span>
+            </div>
+          ) : (
+            <>
+              <div className="ws-subtabs" role="tablist" aria-label="Workspace sections">
+                {[
+                  { id: 'overview', label: 'Overview & Requirements' },
+                  { id: 'documents', label: 'Documents' },
+                  { id: 'clarifications', label: 'Clarifications' },
+                  { id: 'messages', label: 'Messages' },
+                  { id: 'briefs', label: 'Briefs & Reports' },
+                  { id: 'history', label: 'Status History' },
+                ].map((t) => (
+                  <button
+                    key={t.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={subTab === t.id}
+                    className={`proj-tab-btn ${subTab === t.id ? 'proj-tab-btn--active' : ''}`}
+                    onClick={() => setSubTab(t.id)}
+                  >
+                    {t.label}
+                  </button>
+                ))}
+              </div>
+
+              {subTab === 'overview' && project && (
+                <div className="proj-wrap">
+                  <div className="proj-detail-grid">
+                    <div className="proj-detail-box">
+                      <h5>Original Request Description</h5>
+                      <p>{project.description}</p>
+                    </div>
+                    <div className="proj-detail-box">
+                      <h5>Objectives</h5>
+                      <p>{project.objectives || 'Not specified'}</p>
+                    </div>
+                    <div className="proj-detail-box">
+                      <h5>Expected Features</h5>
+                      <p>{project.expected_features || 'Not specified'}</p>
+                    </div>
+                    <div className="proj-detail-box">
+                      <h5>Scope Metadata</h5>
+                      <p>
+                        Audience: {project.target_audience || '—'}
+                        {'\n'}Budget: {project.optional_budget || '—'}
+                        {'\n'}Expected Date: {project.expected_completion_date || '—'}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="proj-planned-strip">
+                    <span>
+                      <strong>AI Requirement Analysis:</strong>{' '}
+                      {workspace?.ai_status?.message || 'AI service coming soon'} (Phase 5).
+                    </span>
+                    <span className="dash-planned-pill">Planned</span>
+                  </div>
+                </div>
+              )}
+
+              {subTab === 'documents' && project && (
+                <ProjectDocumentsWidget
+                  accessToken={accessToken}
+                  projectId={project.id}
+                  canUpload={project.status === 'DRAFT' || project.status === 'ACTIVE'}
+                  onUpdated={refreshWorkspace}
+                />
+              )}
+
+              {subTab === 'clarifications' && project && (
+                collaborationOpen ? (
+                  <ClarificationsSection
+                    accessToken={accessToken}
+                    role={role}
+                    lockedProject={project}
+                    onUpdated={refreshWorkspace}
+                  />
+                ) : (
+                  <div className="dash-empty-box">
+                    <Info size={24} aria-hidden="true" />
+                    <strong>Waiting for Accepted Developer</strong>
+                    <p>Publish this project as ACTIVE and accept a developer invitation to unlock clarifications.</p>
+                  </div>
+                )
+              )}
+
+              {subTab === 'messages' && project && (
+                collaborationOpen ? (
+                  <MessagesSection
+                    accessToken={accessToken}
+                    role={role}
+                    lockedProject={project}
+                    onUpdated={refreshWorkspace}
+                  />
+                ) : (
+                  <div className="dash-empty-box">
+                    <Info size={24} aria-hidden="true" />
+                    <strong>Waiting for Accepted Developer</strong>
+                    <p>Project chat opens as soon as a developer accepts your ACTIVE project invitation.</p>
+                  </div>
+                )
+              )}
+
+              {subTab === 'briefs' && project && (
+                collaborationOpen ? (
+                  <BriefsSection
+                    accessToken={accessToken}
+                    role={role}
+                    lockedProject={project}
+                    onUpdated={refreshWorkspace}
+                  />
+                ) : (
+                  <div className="dash-empty-box">
+                    <Info size={24} aria-hidden="true" />
+                    <strong>Waiting for Accepted Developer</strong>
+                    <p>Approved reports and final project briefs will appear here once collaboration begins.</p>
+                  </div>
+                )
+              )}
+
+              {subTab === 'history' && project && (
+                <div className="proj-history-list">
+                  <h4 style={{ margin: '0 0 4px', color: 'var(--navy)' }}>
+                    <History
+                      size={15}
+                      style={{ display: 'inline', marginRight: 6, verticalAlign: '-2px' }}
+                      aria-hidden="true"
+                    />
+                    Activity Timeline &amp; Status History
+                  </h4>
+                  {project.status_history?.length > 0 ? (
+                    project.status_history.map((h) => (
+                      <div key={h.id} className="proj-history-item">
+                        <div>
+                          <strong>
+                            {h.event_type} ({h.previous_status ? `${h.previous_status} → ` : ''}
+                            {h.new_status})
+                          </strong>
+                          <small>
+                            By {h.actor_username}
+                            {h.note ? ` — ${h.note}` : ''}
+                          </small>
+                        </div>
+                        <span className="proj-history-time">
+                          <Calendar
+                            size={12}
+                            style={{ display: 'inline', marginRight: 4 }}
+                            aria-hidden="true"
+                          />
+                          {formatIst(h.created_at)}
+                        </span>
+                      </div>
+                    ))
+                  ) : (
+                    <p className="dev-hint">No status history recorded yet.</p>
+                  )}
+                </div>
+              )}
+            </>
+          )}
+        </div>
+
+        <div className="dev-modal-foot">
+          <button type="button" className="btn-bubble btn-bubble--outline" onClick={onClose}>
+            Close Workspace
+          </button>
+        </div>
+      </div>
+    </div>
+  )
+}

@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="clarify-bg" x1="8" y1="6" x2="58" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#295DA0" />
+      <stop offset="55%" stop-color="#173A68" />
+      <stop offset="100%" stop-color="#0F294D" />
+    </linearGradient>
+    <radialGradient id="clarify-glow" cx="76%" cy="22%" r="48%">
+      <stop offset="0%" stop-color="#F2A65A" stop-opacity="0.95" />
+      <stop offset="60%" stop-color="#F2A65A" stop-opacity="0.25" />
+      <stop offset="100%" stop-color="#F2A65A" stop-opacity="0" />
+    </radialGradient>
+  </defs>
+  <rect x="4" y="4" width="56" height="56" rx="20" fill="url(#clarify-bg)" />
+  <rect x="4" y="4" width="56" height="56" rx="20" fill="url(#clarify-glow)" />
+  <rect x="5" y="5" width="54" height="54" rx="19" stroke="#FFFFFF" stroke-opacity="0.22" stroke-width="1.5" />
+  <path
+    d="M32 14C33.3 24.4 39.6 30.7 50 32C39.6 33.3 33.3 39.6 32 50C30.7 39.6 24.4 33.3 14 32C24.4 30.7 30.7 24.4 32 14Z"
+    fill="#FFFFFF"
+  />
+  <circle cx="46.5" cy="17.5" r="4" fill="#F2A65A" />
+</svg>

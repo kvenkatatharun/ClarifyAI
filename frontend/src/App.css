@@ -1,0 +1,425 @@
+.app-shell {
+  position: relative;
+  width: 100%;
+  min-height: 100svh;
+  background: var(--bg-page);
+  overflow-x: clip;
+}
+
+/* Multi-scale translucent floating neumorphic bubbles & subtle sparkles */
+.ambient-canvas {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+  overflow: hidden;
+}
+
+.ambient-bubble {
+  position: absolute;
+  border-radius: 50%;
+  will-change: transform;
+}
+
+/* Large soft gradient halos (white-dominant canvas) */
+.ambient-bubble--lg-navy {
+  width: 540px;
+  height: 540px;
+  top: -170px;
+  left: -150px;
+  background: radial-gradient(
+    circle at 35% 35%,
+    rgba(237, 243, 252, 0.96) 0%,
+    rgba(237, 243, 252, 0.44) 52%,
+    rgba(255, 255, 255, 0) 74%
+  );
+  filter: blur(4px);
+}
+
+.ambient-bubble--lg-orange {
+  width: 460px;
+  height: 460px;
+  top: 38%;
+  right: -160px;
+  background: radial-gradient(
+    circle at 42% 40%,
+    rgba(255, 242, 231, 0.92) 0%,
+    rgba(242, 166, 90, 0.16) 46%,
+    rgba(255, 255, 255, 0) 74%
+  );
+  filter: blur(4px);
+}
+
+.ambient-bubble--lg-lower {
+  width: 500px;
+  height: 500px;
+  bottom: 4%;
+  left: -190px;
+  background: radial-gradient(
+    circle at 50% 50%,
+    rgba(237, 243, 252, 0.85) 0%,
+    rgba(237, 243, 252, 0.25) 56%,
+    rgba(255, 255, 255, 0) 76%
+  );
+  filter: blur(4px);
+}
+
+/* Medium glassmorphic / neumorphic floating bubbles */
+.ambient-bubble--md {
+  backdrop-filter: blur(6px);
+  border: 1.5px solid rgba(255, 255, 255, 0.94);
+  box-shadow:
+    -8px -8px 20px rgba(255, 255, 255, 0.95),
+    10px 12px 26px rgba(23, 58, 104, 0.1),
+    inset 4px 4px 10px rgba(255, 255, 255, 0.92),
+    inset -3px -3px 10px rgba(23, 58, 104, 0.06);
+}
+
+.ambient-bubble--md::after {
+  content: '';
+  position: absolute;
+  top: 14%;
+  left: 18%;
+  width: 36%;
+  height: 22%;
+  border-radius: 50%;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.92) 0%, rgba(255, 255, 255, 0) 100%);
+  transform: rotate(-28deg);
+}
+
+.ambient-bubble--md-1 {
+  width: 84px;
+  height: 84px;
+  top: 18%;
+  left: 3.5%;
+  background: radial-gradient(circle at 30% 28%, rgba(255, 255, 255, 0.95) 0%, rgba(237, 243, 252, 0.78) 65%, rgba(23, 58, 104, 0.12) 100%);
+}
+
+.ambient-bubble--md-2 {
+  width: 72px;
+  height: 72px;
+  top: 56%;
+  right: 3.8%;
+  background: radial-gradient(circle at 30% 28%, rgba(255, 255, 255, 0.95) 0%, rgba(255, 242, 231, 0.85) 62%, rgba(242, 166, 90, 0.28) 100%);
+}
+
+.ambient-bubble--md-3 {
+  width: 64px;
+  height: 64px;
+  bottom: 14%;
+  right: 6%;
+  background: radial-gradient(circle at 30% 28%, rgba(255, 255, 255, 0.95) 0%, rgba(237, 243, 252, 0.8) 68%, rgba(23, 58, 104, 0.12) 100%);
+}
+
+/* Small & tiny floating bubbles */
+.ambient-bubble--sm {
+  border: 1px solid rgba(255, 255, 255, 0.95);
+  box-shadow:
+    -4px -4px 10px rgba(255, 255, 255, 0.95),
+    5px 6px 14px rgba(23, 58, 104, 0.12),
+    inset 2px 2px 5px rgba(255, 255, 255, 0.95);
+}
+
+.ambient-bubble--sm-1 {
+  width: 34px;
+  height: 34px;
+  top: 34%;
+  left: 6%;
+  background: radial-gradient(circle at 30% 30%, #ffffff 0%, #fff2e7 58%, rgba(242, 166, 90, 0.36) 100%);
+}
+
+.ambient-bubble--sm-2 {
+  width: 28px;
+  height: 28px;
+  top: 72%;
+  left: 4.5%;
+  background: radial-gradient(circle at 30% 30%, #ffffff 0%, #edf3fc 60%, rgba(23, 58, 104, 0.18) 100%);
+}
+
+.ambient-bubble--sm-3 {
+  width: 30px;
+  height: 30px;
+  top: 28%;
+  right: 5.5%;
+  background: radial-gradient(circle at 30% 30%, #ffffff 0%, #edf3fc 60%, rgba(23, 58, 104, 0.16) 100%);
+}
+
+.ambient-bubble--tiny {
+  border: 1px solid rgba(255, 255, 255, 0.95);
+  box-shadow: 0 6px 14px rgba(23, 58, 104, 0.12);
+}
+
+.ambient-bubble--tiny-1 {
+  width: 14px;
+  height: 14px;
+  top: 22%;
+  left: 11%;
+  background: radial-gradient(circle at 30% 30%, #ffffff 0%, #f2a65a 90%);
+}
+
+.ambient-bubble--tiny-2 {
+  width: 12px;
+  height: 12px;
+  top: 48%;
+  left: 2.5%;
+  background: radial-gradient(circle at 30% 30%, #ffffff 0%, #8fb6eb 90%);
+}
+
+.ambient-bubble--tiny-3 {
+  width: 15px;
+  height: 15px;
+  top: 63%;
+  right: 8.5%;
+  background: radial-gradient(circle at 30% 30%, #ffffff 0%, #f2a65a 90%);
+}
+
+/* Occasional tiny background sparkles */
+.ambient-sparkle {
+  position: absolute;
+  filter: drop-shadow(0 0 6px rgba(242, 166, 90, 0.42));
+}
+
+.ambient-sparkle--1 {
+  top: 16%;
+  left: 9.5%;
+}
+
+.ambient-sparkle--2 {
+  top: 53%;
+  right: 7.2%;
+}
+
+.ambient-sparkle--3 {
+  bottom: 18%;
+  left: 7%;
+}
+
+.ambient-sparkle--4 {
+  bottom: 22%;
+  right: 4.5%;
+}
+
+.app-main {
+  position: relative;
+  z-index: 1;
+}
+
+/* Shared container and soft gradient section bands */
+.container {
+  width: 100%;
+  max-width: 1240px;
+  margin: 0 auto;
+  padding-inline: clamp(20px, 4vw, 48px);
+}
+
+.section-block {
+  padding-block: clamp(72px, 8.5vw, 116px);
+  position: relative;
+}
+
+.section-header {
+  max-width: 720px;
+  margin: 0 auto clamp(42px, 5vw, 62px);
+  text-align: center;
+}
+
+/* Raised neumorphic eyebrow pill */
+.section-eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  padding: 8px 18px;
+  border-radius: var(--radius-pill);
+  background: linear-gradient(145deg, #ffffff 0%, var(--navy-light) 65%, var(--orange-bg) 100%);
+  border: 1px solid rgba(255, 255, 255, 0.96);
+  box-shadow: var(--neu-raised-sm);
+  color: var(--navy-primary);
+  font-size: 0.78rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  margin-bottom: 20px;
+}
+
+.section-eyebrow__dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--orange-soft);
+  box-shadow: 0 0 0 3px rgba(242, 166, 90, 0.25);
+  flex-shrink: 0;
+}
+
+.section-title {
+  font-size: clamp(1.85rem, 3.2vw, 2.65rem);
+  font-weight: 800;
+  line-height: 1.15;
+  letter-spacing: -0.025em;
+  color: var(--navy-primary);
+  margin-bottom: 16px;
+}
+
+.section-subtitle {
+  font-size: clamp(1rem, 1.4vw, 1.125rem);
+  line-height: 1.65;
+  color: var(--text-secondary);
+}
+
+/* Tactile Neumorphic Bubble Buttons */
+.btn-bubble {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  border-radius: var(--radius-pill);
+  padding: 14px 26px;
+  font-size: 0.98rem;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  text-decoration: none;
+  border: 1.5px solid transparent;
+  transition:
+    box-shadow 0.24s ease,
+    background 0.24s ease,
+    border-color 0.24s ease;
+  overflow: visible;
+  user-select: none;
+}
+
+.btn-bubble--navy {
+  background: linear-gradient(150deg, #27589c 0%, #173a68 58%, #0f294d 100%);
+  color: #ffffff;
+  border-color: rgba(255, 255, 255, 0.24);
+  box-shadow:
+    -6px -6px 16px rgba(255, 255, 255, 0.92),
+    8px 14px 28px rgba(23, 58, 104, 0.36),
+    inset 1.5px 1.5px 2px rgba(255, 255, 255, 0.34),
+    inset -2px -2px 6px rgba(10, 26, 51, 0.45);
+}
+
+.btn-bubble--navy:hover {
+  box-shadow:
+    -8px -8px 20px rgba(255, 255, 255, 0.96),
+    12px 18px 34px rgba(23, 58, 104, 0.42),
+    0 0 24px -2px rgba(242, 166, 90, 0.42),
+    inset 1.5px 1.5px 3px rgba(255, 255, 255, 0.42);
+}
+
+.btn-bubble--navy:active {
+  box-shadow:
+    inset 4px 5px 12px rgba(8, 22, 43, 0.56),
+    inset -2px -3px 8px rgba(65, 118, 189, 0.32),
+    0 6px 14px rgba(23, 58, 104, 0.25);
+}
+
+.btn-bubble--outline {
+  background: linear-gradient(145deg, #ffffff 0%, #f1f6fe 100%);
+  color: var(--navy-primary);
+  border-color: rgba(23, 58, 104, 0.22);
+  box-shadow:
+    -7px -7px 16px rgba(255, 255, 255, 0.96),
+    8px 10px 22px rgba(23, 58, 104, 0.14),
+    inset 1.5px 1.5px 2px rgba(255, 255, 255, 1);
+}
+
+.btn-bubble--outline:hover {
+  background: linear-gradient(145deg, #ffffff 0%, var(--navy-light) 100%);
+  border-color: rgba(23, 58, 104, 0.38);
+  box-shadow:
+    -9px -9px 20px rgba(255, 255, 255, 1),
+    12px 14px 28px rgba(23, 58, 104, 0.18),
+    0 0 20px -4px rgba(242, 166, 90, 0.28),
+    inset 1.5px 1.5px 2px rgba(255, 255, 255, 1);
+}
+
+.btn-bubble--outline:active {
+  box-shadow: var(--neu-inset);
+}
+
+/* Reusable neumorphic card surface */
+.neu-surface {
+  background: linear-gradient(145deg, #ffffff 0%, #f4f8fe 100%);
+  border: 1.5px solid rgba(255, 255, 255, 0.95);
+  box-shadow: var(--neu-raised);
+}
+
+/* Skip to content link for keyboard accessibility */
+.skip-link {
+  position: absolute;
+  left: -9999px;
+  top: 12px;
+  z-index: 200;
+  padding: 10px 18px;
+  border-radius: var(--radius-pill);
+  background: var(--navy-primary);
+  color: #ffffff;
+  font-weight: 700;
+  text-decoration: none;
+}
+
+.skip-link:focus {
+  left: 16px;
+}
+
+.route-guard-screen {
+  position: relative;
+  z-index: 1;
+  min-height: 100svh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+}
+
+.route-guard-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  padding: 30px 34px;
+  border-radius: 28px;
+  background: linear-gradient(145deg, #ffffff 0%, #f3f7fe 100%);
+  border: 1.5px solid rgba(255, 255, 255, 0.98);
+  box-shadow: var(--neu-raised);
+  text-align: center;
+}
+
+.route-guard-icon {
+  width: 48px;
+  height: 48px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: linear-gradient(145deg, #27538e 0%, #173a68 100%);
+  color: #ffffff;
+}
+
+.route-guard-spinner {
+  color: var(--navy-primary);
+}
+
+.route-guard-text {
+  font-size: 0.95rem;
+  font-weight: 700;
+  color: var(--navy-primary);
+}
+
+@media (max-width: 767px) {
+  .ambient-bubble--md,
+  .ambient-bubble--sm-2,
+  .ambient-bubble--sm-3,
+  .ambient-bubble--tiny,
+  .ambient-sparkle {
+    display: none;
+  }
+
+  .ambient-bubble--sm-1 {
+    width: 22px;
+    height: 22px;
+    top: 22%;
+    left: 4%;
+    opacity: 0.7;
+  }
+}

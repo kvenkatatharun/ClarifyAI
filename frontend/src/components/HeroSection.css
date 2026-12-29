@@ -1,0 +1,224 @@
+.hero-section {
+  position: relative;
+  min-height: calc(100svh - 86px);
+  display: flex;
+  align-items: center;
+  padding-top: clamp(24px, 3vw, 44px);
+  padding-bottom: clamp(60px, 7.5vw, 96px);
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0) 0%,
+    rgba(255, 255, 255, 0) 76%,
+    rgba(237, 243, 252, 0.36) 100%
+  );
+  overflow-x: clip;
+}
+
+.hero-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.06fr) minmax(0, 0.94fr);
+  align-items: center;
+  gap: clamp(24px, 4vw, 52px);
+}
+
+.hero-content {
+  position: relative;
+  z-index: 4;
+  max-width: 600px;
+}
+
+.hero-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 16px 8px 10px;
+  border-radius: var(--radius-pill);
+  background: linear-gradient(145deg, #ffffff 0%, var(--navy-light) 60%, var(--orange-bg) 100%);
+  border: 1.5px solid rgba(255, 255, 255, 0.96);
+  box-shadow: var(--neu-raised-sm);
+  color: var(--navy-primary);
+  font-size: 0.77rem;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  margin-bottom: 24px;
+}
+
+.hero-badge__star {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: linear-gradient(145deg, #ffe2be 0%, #f2a65a 100%);
+  color: var(--navy-primary);
+  font-size: 0.8rem;
+  line-height: 1;
+  box-shadow:
+    -2px -2px 5px rgba(255, 255, 255, 0.9),
+    3px 4px 8px rgba(23, 58, 104, 0.16);
+  flex-shrink: 0;
+}
+
+.hero-heading {
+  font-size: clamp(2.15rem, 4.15vw, 3.6rem);
+  font-weight: 800;
+  line-height: 1.08;
+  letter-spacing: -0.03em;
+  color: var(--navy-primary);
+  margin-bottom: 22px;
+}
+
+.hero-heading__gradient {
+  background: linear-gradient(135deg, #b45f14 0%, #173a68 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.hero-description {
+  font-size: clamp(1rem, 1.3vw, 1.13rem);
+  line-height: 1.72;
+  color: var(--text-secondary);
+  max-width: 55ch;
+  margin-bottom: 32px;
+}
+
+.hero-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px;
+  margin-bottom: 28px;
+}
+
+.hero-btn-magnetic {
+  display: inline-flex;
+}
+
+.hero-btn {
+  min-height: 52px;
+}
+
+.hero-btn__icon-circle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  transition: transform 0.28s cubic-bezier(0.22, 1, 0.36, 1), background-color 0.25s ease;
+  flex-shrink: 0;
+}
+
+.hero-btn__icon-circle--navy {
+  background: rgba(255, 255, 255, 0.16);
+  color: #ffffff;
+}
+
+.hero-btn__icon-circle--light {
+  background: var(--navy-light);
+  color: var(--navy-primary);
+  box-shadow: var(--neu-inset-subtle);
+}
+
+.hero-btn:hover .hero-btn__icon-circle {
+  transform: rotate(16deg) scale(1.1);
+}
+
+.hero-tagline-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 16px;
+  border-radius: var(--radius-pill);
+  background: linear-gradient(145deg, #ffffff 0%, #f5f9ff 100%);
+  border: 1px solid rgba(255, 255, 255, 0.96);
+  box-shadow: var(--neu-raised-sm);
+  font-size: 0.88rem;
+  font-weight: 700;
+  color: var(--navy-primary);
+}
+
+.hero-tagline-chip__dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: linear-gradient(135deg, #f2a65a 0%, #173a68 100%);
+  box-shadow: 0 0 0 3px rgba(237, 243, 252, 0.95);
+}
+
+.hero-visual {
+  position: relative;
+  z-index: 2;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+}
+
+@media (max-width: 1023px) {
+  .hero-section {
+    min-height: auto;
+    padding-top: 22px;
+    padding-bottom: 52px;
+  }
+
+  .hero-grid {
+    grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr);
+    gap: 18px;
+  }
+
+  .hero-heading {
+    font-size: clamp(1.9rem, 3.6vw, 2.5rem);
+  }
+}
+
+@media (max-width: 767px) {
+  .hero-section {
+    padding-top: 14px;
+    padding-bottom: 44px;
+  }
+
+  .hero-grid {
+    grid-template-columns: 1fr;
+    gap: 28px;
+  }
+
+  .hero-content {
+    max-width: 100%;
+  }
+
+  .hero-badge {
+    font-size: 0.65rem;
+    letter-spacing: 0.055em;
+    padding: 6px 12px 6px 8px;
+    gap: 7px;
+    margin-bottom: 18px;
+  }
+
+  .hero-heading {
+    font-size: clamp(1.95rem, 8vw, 2.35rem);
+    margin-bottom: 16px;
+  }
+
+  .hero-description {
+    margin-bottom: 24px;
+  }
+
+  .hero-actions {
+    flex-direction: column;
+    align-items: stretch;
+    margin-bottom: 22px;
+  }
+
+  .hero-btn-magnetic,
+  .hero-btn {
+    width: 100%;
+    justify-content: center;
+  }
+
+  .hero-visual {
+    justify-content: center;
+  }
+}

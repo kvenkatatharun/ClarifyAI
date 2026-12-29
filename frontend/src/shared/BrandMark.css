@@ -1,0 +1,49 @@
+.brand-mark {
+  display: inline-flex;
+  align-items: center;
+  gap: 11px;
+  text-decoration: none;
+}
+
+.brand-mark__icon-wrap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 14px;
+  box-shadow:
+    0 10px 22px -10px rgba(23, 58, 104, 0.45),
+    0 2px 8px -2px rgba(242, 166, 90, 0.35);
+  flex-shrink: 0;
+}
+
+.brand-mark__svg {
+  width: 100%;
+  height: 100%;
+}
+
+.brand-mark__text {
+  display: flex;
+  flex-direction: column;
+  line-height: 1.1;
+}
+
+.brand-mark__name {
+  font-size: 1.2rem;
+  font-weight: 800;
+  letter-spacing: -0.03em;
+  color: var(--navy-primary);
+}
+
+.brand-mark__ai {
+  background: linear-gradient(135deg, var(--orange-dark) 0%, var(--navy-primary) 85%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.brand-mark__tagline {
+  margin-top: 4px;
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
