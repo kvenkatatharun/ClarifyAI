@@ -29,6 +29,16 @@ class Config:
     OTP_MAX_ATTEMPTS: int = int(os.getenv("OTP_MAX_ATTEMPTS", "5"))
     OTP_RESEND_COOLDOWN_SECONDS: int = int(os.getenv("OTP_RESEND_COOLDOWN_SECONDS", "30"))
 
+    # Phase 5 AI Provider Configuration (never expose or log AI_API_KEY)
+    AI_PROVIDER: str = os.getenv("AI_PROVIDER", "").strip().lower()
+    AI_API_KEY: str = (
+        os.getenv("AI_API_KEY") or os.getenv("GEMINI_API_KEY") or ""
+    ).strip()
+    AI_MODEL: str = (
+        os.getenv("AI_MODEL") or os.getenv("GEMINI_MODEL") or ""
+    ).strip()
+    AI_TIMEOUT_SECONDS: int = int(os.getenv("AI_TIMEOUT_SECONDS", "180"))
+
     PORT: int = int(os.getenv("PORT", "5000"))
     DEBUG: bool = os.getenv("FLASK_DEBUG", "false").lower() == "true"
 
@@ -42,6 +52,25 @@ class Config:
             "GMAIL_APP_PASSWORD": cls.GMAIL_APP_PASSWORD,
         }
         return [key for key, value in required.items() if not value]
+
+    @classmethod
+    def ai_configured(cls) -> bool:
+        return cls.AI_PROVIDER == "gemini" and bool(cls.AI_API_KEY) and bool(cls.AI_MODEL)
+
+    @classmethod
+    def ai_status_summary(cls) -> dict:
+        configured = cls.ai_configured()
+        return {
+            "configured": configured,
+            "provider": cls.AI_PROVIDER or None,
+            "model": cls.AI_MODEL or None,
+            "status": "Ready" if configured else "Unconfigured",
+            "message": (
+                f"Gemini AI active ({cls.AI_MODEL})"
+                if configured
+                else "AI provider is not configured on the backend."
+            ),
+        }
 
     @classmethod
     def validate_admin_ready(cls) -> None:

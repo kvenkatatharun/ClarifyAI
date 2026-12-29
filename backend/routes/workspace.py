@@ -4,7 +4,7 @@ import uuid
 
 from flask import Blueprint, g, jsonify, request
 
-from config import ConfigError
+from config import Config, ConfigError
 from email_service import EmailSendError, send_workspace_notification_email
 from rate_limit import rate_limit
 from routes.auth import require_role, require_verified_session
@@ -490,14 +490,12 @@ def _serialize_briefs(admin_client, project_id: str, role: str) -> dict:
                 "document_id": str(v["document_id"]) if v.get("document_id") else None,
                 "approved_at": v.get("approved_at"),
                 "client_confirmed_at": v.get("client_confirmed_at"),
+                "client_change_note": v.get("client_change_note") or "",
                 "created_at": v.get("created_at"),
             }
             for v in visible_versions
         ],
-        "ai_status": {
-            "status": "Planned",
-            "message": "AI service coming soon",
-        },
+        "ai_status": Config.ai_status_summary(),
     }
 
 
@@ -547,7 +545,7 @@ def get_project_workspace(project_id: str):
             briefs = {
                 "brief": {"project_id": project_id.strip(), "current_version": 0, "status": "PENDING"},
                 "versions": [],
-                "ai_status": {"status": "Planned", "message": "AI service coming soon"},
+                "ai_status": Config.ai_status_summary(),
             }
     except ConfigError as exc:
         return jsonify({"error": str(exc)}), 503
@@ -565,7 +563,7 @@ def get_project_workspace(project_id: str):
                 "clarifications": clarifications,
                 "messages": messages,
                 "briefs": briefs,
-                "ai_status": {"status": "Planned", "message": "AI service coming soon"},
+                "ai_status": Config.ai_status_summary(),
             }
         ),
         200,
@@ -1283,7 +1281,7 @@ def get_project_briefs(project_id: str):
                         "brief": {"project_id": project_id.strip(), "current_version": 0, "status": "PENDING"},
                         "versions": [],
                         "schema_ready": False,
-                        "ai_status": {"status": "Planned", "message": "AI service coming soon"},
+                        "ai_status": Config.ai_status_summary(),
                     }
                 ),
                 200,

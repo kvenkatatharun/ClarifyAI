@@ -201,6 +201,13 @@ export function ProjectDocumentsWidget({
 
       {canUpload && !schemaMissing && (
         <form className="ws-doc-upload-card" onSubmit={handleUpload}>
+          <div className="proj-ai-notice" style={{ marginBottom: 4 }} role="note">
+            <Info size={16} aria-hidden="true" />
+            <span>
+              Uploaded documents and project notes may be processed by ClarifyAI&rsquo;s external
+              Gemini AI service when the developer runs requirements analysis.
+            </span>
+          </div>
           <div className="ws-doc-upload-row">
             <input
               type="file"
@@ -513,6 +520,12 @@ export function ClarificationsSection({ accessToken, role, lockedProject = null,
           <span>{noticeMsg}</span>
         </div>
       )}
+      {noticeMsg && (
+        <div className="auth-alert auth-alert--success" role="status">
+          <CheckCircle2 size={18} className="auth-alert__icon" aria-hidden="true" />
+          <span>{noticeMsg}</span>
+        </div>
+      )}
 
       {projectsSchemaMissing || schemaMissing ? (
         <div className="dash-empty-box">
@@ -686,6 +699,9 @@ export function ClarificationsSection({ accessToken, role, lockedProject = null,
                       onSubmit={(e) => handleAnswer(clar.id, e)}
                       style={{ marginTop: 4 }}
                     >
+                      <small style={{ color: 'var(--text-muted)' }}>
+                        Note: Submitted answers and attached files may be processed by ClarifyAI&rsquo;s external Gemini AI service during re-analysis.
+                      </small>
                       <textarea
                         rows={2}
                         className="dev-input dev-textarea"
@@ -957,7 +973,25 @@ export function MessagesSection({ accessToken, role, lockedProject = null, onUpd
                       <span>{formatIst(m.created_at)}</span>
                     </div>
                     {m.body && <p className="ws-chat-msg__body">{m.body}</p>}
-                    {m.report_version && (
+                    {m.summary_highlights && (
+                      <div className="ws-chat-highlights">
+                        <strong>
+                          {m.message_type === 'FINAL_BRIEF'
+                            ? `Final Project Brief v${m.report_version || ''}`
+                            : `AI Analysis Highlights (v${m.report_version || ''})`}
+                        </strong>
+                        {m.summary_highlights.generated_at_ist && (
+                          <small>Approved: {m.summary_highlights.generated_at_ist}</small>
+                        )}
+                        {m.summary_highlights.unreadable_documents_count > 0 && (
+                          <small>
+                            Note: {m.summary_highlights.unreadable_documents_count} attached file(s)
+                            could not be read by AI and need manual review.
+                          </small>
+                        )}
+                      </div>
+                    )}
+                    {m.report_version && !m.summary_highlights && (
                       <div className="proj-completion-flag">
                         <span>Report Version v{m.report_version}</span>
                       </div>
@@ -1059,7 +1093,12 @@ export function BriefsSection({ accessToken, role, lockedProject = null, onUpdat
   const [loading, setLoading] = useState(() => Boolean(lockedProject?.id))
   const [schemaMissing, setSchemaMissing] = useState(false)
   const [errorMsg, setErrorMsg] = useState('')
+  const [noticeMsg, setNoticeMsg] = useState('')
   const [downloadingId, setDownloadingId] = useState('')
+  const [expandedVersionId, setExpandedVersionId] = useState('')
+  const [acceptedSuggestionsByVer, setAcceptedSuggestionsByVer] = useState({})
+  const [changeNoteByVer, setChangeNoteByVer] = useState({})
+  const [actionBusy, setActionBusy] = useState('')
 
   const effectiveProjectId = lockedProject?.id || selectedId
 
@@ -1087,6 +1126,56 @@ export function BriefsSection({ accessToken, role, lockedProject = null, onUpdat
     }
   }, [accessToken, effectiveProjectId])
 
+  const reloadBriefs = async () => {
+    if (!effectiveProjectId) return
+    const res = await authApi.getProjectBriefs(accessToken, effectiveProjectId)
+    setBriefsData(res)
+  }
+
+  const handleConfirmBrief = async (ver) => {
+    if (!effectiveProjectId || actionBusy) return
+    setActionBusy(`confirm:${ver.id}`)
+    setErrorMsg('')
+    setNoticeMsg('')
+    const chosenMap = acceptedSuggestionsByVer[ver.id] || {}
+    const accepted = Object.entries(chosenMap)
+      .filter(([, checked]) => checked)
+      .map(([text]) => text)
+    try {
+      const res = await authApi.confirmBriefVersion(accessToken, effectiveProjectId, ver.id, accepted)
+      setNoticeMsg(res.message || 'Requirements confirmed.')
+      await reloadBriefs()
+      onUpdated?.()
+    } catch (err) {
+      setErrorMsg(err?.message || 'Unable to confirm requirements.')
+    } finally {
+      setActionBusy('')
+    }
+  }
+
+  const handleRequestChanges = async (ver) => {
+    if (!effectiveProjectId || actionBusy) return
+    const note = (changeNoteByVer[ver.id] || '').trim()
+    if (note.length < 5) {
+      setErrorMsg('Please describe the requested changes (at least 5 characters).')
+      return
+    }
+    setActionBusy(`changes:${ver.id}`)
+    setErrorMsg('')
+    setNoticeMsg('')
+    try {
+      const res = await authApi.requestBriefChanges(accessToken, effectiveProjectId, ver.id, note)
+      setChangeNoteByVer((prev) => ({ ...prev, [ver.id]: '' }))
+      setNoticeMsg(res.message || 'Change request sent to developer.')
+      await reloadBriefs()
+      onUpdated?.()
+    } catch (err) {
+      setErrorMsg(err?.message || 'Unable to submit change request.')
+    } finally {
+      setActionBusy('')
+    }
+  }
+
   const handleDownloadVersionDoc = async (docId) => {
     if (downloadingId || !docId) return
     setDownloadingId(docId)
@@ -1100,6 +1189,33 @@ export function BriefsSection({ accessToken, role, lockedProject = null, onUpdat
     } finally {
       setDownloadingId('')
     }
+  }
+
+  const extractBriefItems = (sc = {}) => {
+    const keys = [
+      ['confirmed_objectives', 'Confirmed Objectives'],
+      ['final_functional_requirements', 'Final Functional Requirements'],
+      ['final_non_functional_requirements', 'Final Non-Functional Requirements'],
+      ['agreed_features', 'Agreed Features'],
+      ['scope_and_exclusions', 'Scope & Exclusions'],
+      ['remaining_assumptions', 'Remaining Assumptions'],
+      ['main_objectives', 'Main Objectives'],
+      ['functional_requirements', 'Functional Requirements'],
+      ['expected_features', 'Expected Features'],
+      ['assumptions_and_confirmations', 'Assumptions'],
+    ]
+    const confirmed = []
+    const suggestions = []
+    keys.forEach(([k, label]) => {
+      ;(sc[k] || []).forEach((item) => {
+        if (item.classification === 'CLIENT_CONFIRMED') {
+          confirmed.push({ ...item, section: label })
+        } else {
+          suggestions.push({ ...item, section: label })
+        }
+      })
+    })
+    return { confirmed, suggestions }
   }
 
   return (
@@ -1121,12 +1237,14 @@ export function BriefsSection({ accessToken, role, lockedProject = null, onUpdat
                 Project Briefs &amp; Documents
               </h2>
               <p className="dash-panel__subtitle">
-                Immutable version-ready repository for approved project reports, final briefs, and
-                private project documents.
+                Immutable version-locked repository for approved AI reports, final project briefs,
+                client confirmations, and private project documents.
               </p>
             </div>
           </div>
-          <span className="dash-planned-pill">AI PDF Generation: Phase 5</span>
+          <span className="dash-role-pill">
+            {briefsData?.brief?.status ? `Status: ${briefsData.brief.status}` : 'Versioned PDFs'}
+          </span>
         </div>
       )}
 
@@ -1158,6 +1276,12 @@ export function BriefsSection({ accessToken, role, lockedProject = null, onUpdat
         <div className="auth-alert auth-alert--error" role="alert">
           <AlertCircle size={18} className="auth-alert__icon" aria-hidden="true" />
           <span>{errorMsg || projectsError}</span>
+        </div>
+      )}
+      {noticeMsg && (
+        <div className="auth-alert auth-alert--success" role="status">
+          <CheckCircle2 size={18} className="auth-alert__icon" aria-hidden="true" />
+          <span>{noticeMsg}</span>
         </div>
       )}
 
@@ -1194,39 +1318,208 @@ export function BriefsSection({ accessToken, role, lockedProject = null, onUpdat
                 <BrainCircuit size={24} aria-hidden="true" />
                 <strong>No published reports or final briefs yet</strong>
                 <p>
-                  {briefsData?.ai_status?.message || 'AI service coming soon'} — Phase 5 will
-                  publish immutable analysis PDFs and final briefs into this version history.
+                  {briefsData?.ai_status?.message ||
+                    'Approved analysis PDFs and final briefs will appear here once shared by your developer.'}
                 </p>
               </div>
             ) : (
-              briefsData.versions.map((ver) => (
-                <div key={ver.id} className="ws-brief-card">
-                  <div>
-                    <div className="dev-modal-badges" style={{ marginBottom: 6 }}>
-                      <span className="dash-role-pill dash-role-pill--sm">
-                        v{ver.version_number}
-                      </span>
-                      <span className="dev-chip dev-chip--orange">{ver.kind}</span>
+              briefsData.versions.map((ver) => {
+                const isExpanded = expandedVersionId === ver.id
+                const { confirmed, suggestions } = extractBriefItems(ver.structured_content)
+                const isFinalAndUnconfirmed =
+                  role === 'client' &&
+                  ver.kind === 'FINAL_BRIEF' &&
+                  !ver.client_confirmed_at
+                return (
+                  <div key={ver.id} className="ws-brief-card">
+                    <div style={{ flex: 1, minWidth: 230 }}>
+                      <div className="dev-modal-badges" style={{ marginBottom: 6 }}>
+                        <span className="dash-role-pill dash-role-pill--sm">
+                          v{ver.version_number}
+                        </span>
+                        <span className="dev-chip dev-chip--orange">{ver.kind}</span>
+                        {ver.client_confirmed_at && (
+                          <span className="ai-badge-confirmed">Requirements Confirmed</span>
+                        )}
+                      </div>
+                      <strong style={{ color: 'var(--navy)' }}>{ver.title}</strong>
+                      {ver.summary && <p className="dev-hint">{ver.summary}</p>}
+                      <small style={{ color: 'var(--text-muted)' }}>
+                        Published: {formatIst(ver.approved_at || ver.created_at)}
+                        {ver.client_confirmed_at
+                          ? ` • Confirmed: ${formatIst(ver.client_confirmed_at)}`
+                          : ''}
+                      </small>
+                      {ver.client_change_note && (
+                        <div className="proj-completion-flag" style={{ marginTop: 8 }}>
+                          <span>Client Change Request: {ver.client_change_note}</span>
+                        </div>
+                      )}
                     </div>
-                    <strong style={{ color: 'var(--navy)' }}>{ver.title}</strong>
-                    {ver.summary && <p className="dev-hint">{ver.summary}</p>}
-                    <small style={{ color: 'var(--text-muted)' }}>
-                      Published: {formatIst(ver.approved_at || ver.created_at)}
-                    </small>
+
+                    <div className="ai-actions-bar">
+                      <button
+                        type="button"
+                        className="proj-tab-btn"
+                        onClick={() => setExpandedVersionId(isExpanded ? '' : ver.id)}
+                      >
+                        {isExpanded ? 'Hide Details' : 'Review Contents'}
+                      </button>
+                      {ver.document_id && (
+                        <button
+                          type="button"
+                          className="btn-bubble btn-bubble--outline dev-card-btn"
+                          onClick={() => handleDownloadVersionDoc(ver.document_id)}
+                          disabled={downloadingId === ver.document_id}
+                        >
+                          <Download size={14} aria-hidden="true" />
+                          <span>Download PDF</span>
+                        </button>
+                      )}
+                    </div>
+
+                    {isExpanded && (
+                      <div className="ai-brief-expand">
+                        {ver.structured_content?.project_overview && (
+                          <div className="proj-detail-box">
+                            <h5>Project Overview</h5>
+                            <p>{ver.structured_content.project_overview}</p>
+                          </div>
+                        )}
+
+                        {confirmed.length > 0 && (
+                          <div>
+                            <h5 style={{ margin: '0 0 6px', color: 'var(--navy)' }}>
+                              Client Confirmed Requirements
+                            </h5>
+                            <div className="ai-classified-list">
+                              {confirmed.map((c, idx) => (
+                                <div key={idx} className="ai-classified-item">
+                                  <div className="ai-classified-item__top">
+                                    <strong>{c.text}</strong>
+                                    <span className="ai-badge-confirmed">Client confirmed</span>
+                                  </div>
+                                  {c.evidence && (
+                                    <p className="ai-evidence-quote">
+                                      Evidence: &ldquo;{c.evidence}&rdquo;
+                                    </p>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
+                        {suggestions.length > 0 && (
+                          <div>
+                            <h5 style={{ margin: '0 0 6px', color: 'var(--navy)' }}>
+                              AI Suggestions (Remain optional unless accepted by client)
+                            </h5>
+                            <div className="ai-classified-list">
+                              {suggestions.map((s, idx) => {
+                                const checked = Boolean(
+                                  (acceptedSuggestionsByVer[ver.id] || {})[s.text],
+                                )
+                                return (
+                                  <div key={idx} className="ai-classified-item">
+                                    <div className="ai-classified-item__top">
+                                      {isFinalAndUnconfirmed ? (
+                                        <label
+                                          style={{
+                                            display: 'flex',
+                                            alignItems: 'center',
+                                            gap: 8,
+                                            flex: 1,
+                                            color: 'var(--navy)',
+                                            fontWeight: 700,
+                                          }}
+                                        >
+                                          <input
+                                            type="checkbox"
+                                            checked={checked}
+                                            onChange={(e) =>
+                                              setAcceptedSuggestionsByVer((prev) => ({
+                                                ...prev,
+                                                [ver.id]: {
+                                                  ...(prev[ver.id] || {}),
+                                                  [s.text]: e.target.checked,
+                                                },
+                                              }))
+                                            }
+                                          />
+                                          <span>Accept into scope: {s.text}</span>
+                                        </label>
+                                      ) : (
+                                        <strong>{s.text}</strong>
+                                      )}
+                                      <span className="ai-badge-suggestion">AI suggestion</span>
+                                    </div>
+                                  </div>
+                                )
+                              })}
+                            </div>
+                          </div>
+                        )}
+
+                        {isFinalAndUnconfirmed && (
+                          <div className="ws-doc-upload-card">
+                            <div className="ai-confirm-actions">
+                              <button
+                                type="button"
+                                className="proj-btn-success"
+                                onClick={() => handleConfirmBrief(ver)}
+                                disabled={Boolean(actionBusy)}
+                              >
+                                <CheckCircle2 size={15} aria-hidden="true" />
+                                <span>
+                                  {actionBusy === `confirm:${ver.id}`
+                                    ? 'Confirming...'
+                                    : 'Confirm Requirements'}
+                                </span>
+                              </button>
+                            </div>
+
+                            <div className="dev-field" style={{ marginTop: 6 }}>
+                              <label htmlFor={`chg-${ver.id}`} className="dev-label">
+                                Or Request Changes (Creates a new version without overwriting v
+                                {ver.version_number})
+                              </label>
+                              <textarea
+                                id={`chg-${ver.id}`}
+                                rows={2}
+                                className="dev-input dev-textarea"
+                                placeholder="Describe any scope edits or adjustments needed before confirming..."
+                                value={changeNoteByVer[ver.id] || ''}
+                                onChange={(e) =>
+                                  setChangeNoteByVer((prev) => ({
+                                    ...prev,
+                                    [ver.id]: e.target.value,
+                                  }))
+                                }
+                                maxLength={2000}
+                              />
+                            </div>
+                            <div>
+                              <button
+                                type="button"
+                                className="proj-btn-danger"
+                                onClick={() => handleRequestChanges(ver)}
+                                disabled={Boolean(actionBusy)}
+                              >
+                                <span>
+                                  {actionBusy === `changes:${ver.id}`
+                                    ? 'Submitting...'
+                                    : 'Request Changes'}
+                                </span>
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
-                  {ver.document_id && (
-                    <button
-                      type="button"
-                      className="btn-bubble btn-bubble--outline dev-card-btn"
-                      onClick={() => handleDownloadVersionDoc(ver.document_id)}
-                      disabled={downloadingId === ver.document_id}
-                    >
-                      <Download size={14} aria-hidden="true" />
-                      <span>Download PDF</span>
-                    </button>
-                  )}
-                </div>
-              ))
+                )
+              })
             )}
           </div>
 
@@ -1386,9 +1679,11 @@ export function SharedWorkspaceModal({ accessToken, role, projectId, onClose, on
                   <div className="proj-planned-strip">
                     <span>
                       <strong>AI Requirement Analysis:</strong>{' '}
-                      {workspace?.ai_status?.message || 'AI service coming soon'} (Phase 5).
+                      {workspace?.ai_status?.message || 'Gemini AI Integration Active'}
                     </span>
-                    <span className="dash-planned-pill">Planned</span>
+                    <span className="dash-role-pill dash-role-pill--sm">
+                      {workspace?.ai_status?.status || 'Ready'}
+                    </span>
                   </div>
                 </div>
               )}

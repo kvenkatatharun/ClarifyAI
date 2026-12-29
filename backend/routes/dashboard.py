@@ -1,5 +1,6 @@
 from flask import Blueprint, g, jsonify
 
+from config import Config
 from routes.auth import require_role, require_verified_session
 from routes.projects import (
     _enrich_projects,
@@ -258,10 +259,7 @@ def _build_dashboard_payload(ctx: dict) -> dict:
             "change_password_status": "Planned",
         },
         "overview": overview,
-        "ai_analysis": {
-            "status": "Planned",
-            "message": "AI service coming soon",
-        },
+        "ai_analysis": Config.ai_status_summary(),
     }
 
 

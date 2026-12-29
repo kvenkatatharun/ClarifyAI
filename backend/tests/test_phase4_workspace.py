@@ -443,7 +443,7 @@ class Phase4WorkspaceTestCase(unittest.TestCase):
         ).get_json()
         self.assertEqual(len(c_briefs["versions"]), 1)
         self.assertEqual(c_briefs["versions"][0]["version_number"], 1)
-        self.assertEqual(c_briefs["ai_status"]["message"], "AI service coming soon")
+        self.assertIn(c_briefs["ai_status"]["status"], {"Ready", "Unconfigured"})
 
         d_briefs = self.client.get(
             f"/api/projects/{self.project_id}/briefs",

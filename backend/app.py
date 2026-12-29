@@ -2,6 +2,7 @@ from flask import Flask, jsonify
 from flask_cors import CORS
 
 from config import Config
+from routes.ai_analysis import ai_bp
 from routes.auth import auth_bp
 from routes.dashboard import dashboard_bp
 from routes.developers import developers_bp
@@ -26,6 +27,7 @@ def create_app() -> Flask:
     app.register_blueprint(developers_bp)
     app.register_blueprint(projects_bp)
     app.register_blueprint(workspace_bp)
+    app.register_blueprint(ai_bp)
 
     @app.after_request
     def add_security_headers(response):
@@ -56,4 +58,11 @@ def create_app() -> Flask:
 app = create_app()
 
 if __name__ == "__main__":
+    try:
+        from ai_service import recover_stale_ai_runs
+        from supabase_client import create_admin_client
+
+        recover_stale_ai_runs(create_admin_client(), mark_interrupted=True)
+    except Exception:
+        pass
     app.run(host="127.0.0.1", port=Config.PORT, debug=Config.DEBUG)

@@ -389,7 +389,7 @@ def _enrich_projects(admin_client, project_rows: list[dict]) -> list[dict]:
                     "clarifications": "Active",
                     "messages": "Active",
                     "briefs": "Active",
-                    "ai_analysis": "AI service coming soon",
+                    "ai_analysis": Config.ai_status_summary()["status"],
                 },
             }
         )

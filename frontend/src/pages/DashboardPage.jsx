@@ -30,6 +30,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react'
+import { AiAnalysisPanel } from '../components/dashboard/AiAnalysisPanel'
 import { DeveloperProfileEditor } from '../components/dashboard/DeveloperProfileEditor'
 import { FindDevelopersPanel } from '../components/dashboard/FindDevelopersPanel'
 import { InvitationsPanel } from '../components/dashboard/InvitationsPanel'
@@ -64,7 +65,7 @@ const DEVELOPER_SIDEBAR_ITEMS = [
   { id: 'overview', label: 'Overview', Icon: LayoutDashboard },
   { id: 'incoming-invitations', label: 'Incoming Invitations', Icon: Inbox },
   { id: 'my-projects', label: 'My Projects', Icon: FolderKanban },
-  { id: 'ai-analysis', label: 'AI Analysis', Icon: BrainCircuit, badge: 'Planned' },
+  { id: 'ai-analysis', label: 'AI Analysis', Icon: BrainCircuit },
   { id: 'clarifications', label: 'Clarifications', Icon: HelpCircle },
   { id: 'project-briefs', label: 'Project Briefs', Icon: FileCheck2 },
   { id: 'messages', label: 'Messages', Icon: MessageSquare },
@@ -72,14 +73,7 @@ const DEVELOPER_SIDEBAR_ITEMS = [
   { id: 'settings', label: 'Settings', Icon: Settings },
 ]
 
-const PLANNED_DETAILS = {
-  'ai-analysis': {
-    title: 'AI Analysis',
-    phase: 'Planned',
-    description: 'AI service coming soon',
-    isAiNotice: true,
-  },
-}
+const PLANNED_DETAILS = {}
 
 function formatDateTime(isoString) {
   if (!isoString) return 'Just verified'
@@ -710,8 +704,8 @@ export function DashboardPage({ expectedRole }) {
                           className="dash-quick-card"
                           onClick={() => setActiveTab('ai-analysis')}
                         >
-                          <span>AI Analysis — AI service coming soon</span>
-                          <span className="dash-planned-pill">Planned</span>
+                          <span>AI Analysis — {dashboardData?.ai_analysis?.status || 'Ready'}</span>
+                          <span className="dash-role-pill dash-role-pill--sm">Active</span>
                         </button>
                         <button
                           type="button"
@@ -833,6 +827,13 @@ export function DashboardPage({ expectedRole }) {
 
             {activeTab === 'my-developer-profile' && isDeveloper && (
               <DeveloperProfileEditor accessToken={accessToken} username={username} />
+            )}
+
+            {activeTab === 'ai-analysis' && isDeveloper && (
+              <AiAnalysisPanel
+                accessToken={accessToken}
+                onUpdated={() => fetchDashboard()}
+              />
             )}
 
             {activeTab === 'my-profile' && !isDeveloper && (

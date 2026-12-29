@@ -252,4 +252,54 @@ export const authApi = {
     }),
   markAllNotificationsRead: (token) =>
     request('/api/notifications/read-all', { method: 'POST', token }),
+
+  // Phase 5: Real AI Analysis, Draft Review, Approval, PDF & Final Brief Confirmation
+  getProjectAiStatus: (token, projectId) =>
+    request(`/api/projects/${encodeURIComponent(projectId)}/ai/status`, { method: 'GET', token }),
+  startProjectAiAnalysis: (token, projectId, runMode = 'INITIAL_ANALYSIS') =>
+    request(`/api/projects/${encodeURIComponent(projectId)}/ai/analyze`, {
+      method: 'POST',
+      body: { run_mode: runMode },
+      token,
+    }),
+  retryAiRun: (token, projectId, runId) =>
+    request(
+      `/api/projects/${encodeURIComponent(projectId)}/ai/runs/${encodeURIComponent(runId)}/retry`,
+      { method: 'POST', token },
+    ),
+  editAiReport: (token, projectId, reportId, payload) =>
+    request(
+      `/api/projects/${encodeURIComponent(projectId)}/ai/reports/${encodeURIComponent(reportId)}`,
+      { method: 'PATCH', body: payload, token },
+    ),
+  sendAiQuestions: (token, projectId, reportId, questions) =>
+    request(
+      `/api/projects/${encodeURIComponent(projectId)}/ai/reports/${encodeURIComponent(reportId)}/send-questions`,
+      { method: 'POST', body: { questions }, token },
+    ),
+  approveAiReport: (token, projectId, reportId) =>
+    request(
+      `/api/projects/${encodeURIComponent(projectId)}/ai/reports/${encodeURIComponent(reportId)}/approve`,
+      { method: 'POST', token },
+    ),
+  sendAiReportToClient: (token, projectId, reportId) =>
+    request(
+      `/api/projects/${encodeURIComponent(projectId)}/ai/reports/${encodeURIComponent(reportId)}/send-to-client`,
+      { method: 'POST', token },
+    ),
+  downloadAiReportPdf: (token, projectId, reportId) =>
+    request(
+      `/api/projects/${encodeURIComponent(projectId)}/ai/reports/${encodeURIComponent(reportId)}/pdf`,
+      { method: 'GET', token },
+    ),
+  confirmBriefVersion: (token, projectId, versionId, acceptedSuggestions = []) =>
+    request(
+      `/api/projects/${encodeURIComponent(projectId)}/briefs/versions/${encodeURIComponent(versionId)}/confirm`,
+      { method: 'POST', body: { accepted_suggestions: acceptedSuggestions }, token },
+    ),
+  requestBriefChanges: (token, projectId, versionId, note) =>
+    request(
+      `/api/projects/${encodeURIComponent(projectId)}/briefs/versions/${encodeURIComponent(versionId)}/request-changes`,
+      { method: 'POST', body: { note }, token },
+    ),
 }

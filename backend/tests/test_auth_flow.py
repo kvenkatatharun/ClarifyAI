@@ -479,7 +479,7 @@ class AuthFlowTestCase(unittest.TestCase):
         c_ok = self.client.get("/api/client/dashboard", headers={"Authorization": f"Bearer {client_jwt}"})
         self.assertEqual(c_ok.status_code, 200)
         self.assertEqual(c_ok.get_json()["role"], "client")
-        self.assertEqual(c_ok.get_json()["ai_analysis"]["status"], "Planned")
+        self.assertIn(c_ok.get_json()["ai_analysis"]["status"], {"Ready", "Unconfigured"})
         self.assertEqual(c_ok.get_json()["security"]["change_password_status"], "Planned")
 
         c_forbidden = self.client.get("/api/developer/dashboard", headers={"Authorization": f"Bearer {client_jwt}"})
@@ -493,7 +493,7 @@ class AuthFlowTestCase(unittest.TestCase):
         d_ok = self.client.get("/api/developer/dashboard", headers={"Authorization": f"Bearer {dev_jwt}"})
         self.assertEqual(d_ok.status_code, 200)
         self.assertEqual(d_ok.get_json()["role"], "developer")
-        self.assertEqual(d_ok.get_json()["ai_analysis"]["message"], "AI service coming soon")
+        self.assertIn(d_ok.get_json()["ai_analysis"]["status"], {"Ready", "Unconfigured"})
 
         d_forbidden = self.client.get("/api/client/dashboard", headers={"Authorization": f"Bearer {dev_jwt}"})
         self.assertEqual(d_forbidden.status_code, 403)
