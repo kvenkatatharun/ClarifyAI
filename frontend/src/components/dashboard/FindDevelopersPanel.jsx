@@ -259,9 +259,27 @@ export function FindDevelopersPanel({ accessToken, onInvited, onOpenNewProject }
         </div>
 
         {errorMsg && (
-          <div className="auth-alert auth-alert--error" role="alert" style={{ marginBottom: 16 }}>
-            <AlertCircle size={18} className="auth-alert__icon" aria-hidden="true" />
-            <span>{errorMsg}</span>
+          <div className="auth-alert auth-alert--error clarify-retry-row" role="alert" style={{ marginBottom: 16 }}>
+            <div className="clarify-retry-row__msg">
+              <AlertCircle size={18} className="auth-alert__icon" aria-hidden="true" />
+              <span>{errorMsg}</span>
+            </div>
+            <button
+              type="button"
+              className="btn-bubble btn-bubble--outline dev-card-btn"
+              onClick={() =>
+                loadDirectory({
+                  q: query,
+                  skill: skillFilter,
+                  language: languageFilter,
+                  framework: frameworkFilter,
+                  experience_level: levelFilter,
+                })
+              }
+              disabled={loading}
+            >
+              Retry
+            </button>
           </div>
         )}
 
@@ -273,9 +291,9 @@ export function FindDevelopersPanel({ accessToken, onInvited, onOpenNewProject }
         )}
 
         {loading ? (
-          <div className="dash-loading-card" role="status" aria-live="polite">
-            <Loader2 size={22} className="spin-icon" aria-hidden="true" />
-            <span>Searching public developer profiles...</span>
+          <div className="clarify-skeleton-list" role="status" aria-live="polite" aria-label="Searching public developer profiles">
+            <div className="clarify-skeleton-row" />
+            <div className="clarify-skeleton-row" />
           </div>
         ) : developers.length === 0 ? (
           <div className="dash-empty-box">

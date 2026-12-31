@@ -11,6 +11,7 @@ from email_service import (
     dispatch_email_async,
     send_workspace_notification_email,
 )
+from preferences_service import should_deliver_notification, should_mask_email_preview
 from rate_limit import rate_limit
 from routes.auth import require_role, require_verified_session
 from routes.projects import (
@@ -77,8 +78,13 @@ def _notify_user_email_nonblocking(
     event_heading: str,
     summary_text: str,
     action_hint: str,
+    event_type: str = "CHAT_MESSAGE",
 ) -> bool:
     try:
+        if not should_deliver_notification(
+            admin_client, str(recipient_id), event_type=event_type, channel="email"
+        ):
+            return False
         rows = (
             admin_client.table("profiles")
             .select("id, username, email")
@@ -90,13 +96,18 @@ def _notify_user_email_nonblocking(
         )
         if not rows or not rows[0].get("email"):
             return False
+        safe_summary = (
+            "You have a new update in your ClarifyAI project workspace. Sign in to view details."
+            if should_mask_email_preview(admin_client, str(recipient_id))
+            else summary_text
+        )
         mail_kwargs = {
             "to_email": rows[0]["email"],
             "recipient_username": rows[0]["username"],
             "actor_username": actor_username,
             "project_title": project_title,
             "event_heading": event_heading,
-            "summary_text": summary_text,
+            "summary_text": safe_summary,
             "action_hint": action_hint,
         }
         if send_workspace_notification_email is _REAL_SEND_WORKSPACE_EMAIL:
@@ -229,28 +240,36 @@ def _require_project_participant(
         return None, None, (jsonify({"error": "Invalid project ID."}), 400)
 
     pid = project_id.strip()
-    proj_rows = (
-        admin_client.table("projects")
-        .select("*")
-        .eq("id", pid)
-        .limit(1)
-        .execute()
-        .data
-        or []
-    )
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_proj = pool.submit(
+            lambda: admin_client.table("projects")
+            .select(
+                "id, client_id, title, description, category, objectives, expected_features, "
+                "target_audience, optional_technologies, optional_budget, expected_completion_date, "
+                "status, completion_requested_by, completion_requested_at, completion_request_note, "
+                "completed_by, completed_at, cancelled_at, created_at, updated_at"
+            )
+            .eq("id", pid)
+            .limit(1)
+            .execute()
+            .data
+            or []
+        )
+        f_mem = pool.submit(
+            lambda: admin_client.table("project_members")
+            .select("id, project_id, client_id, developer_id, invitation_id, joined_at")
+            .eq("project_id", pid)
+            .limit(1)
+            .execute()
+            .data
+            or []
+        )
+        proj_rows = f_proj.result()
+        member_rows = f_mem.result()
+
     if not proj_rows:
         return None, None, (jsonify({"error": "Project not found."}), 404)
     project = proj_rows[0]
-
-    member_rows = (
-        admin_client.table("project_members")
-        .select("*")
-        .eq("project_id", pid)
-        .limit(1)
-        .execute()
-        .data
-        or []
-    )
     member = member_rows[0] if member_rows else None
 
     if role == "client":
@@ -302,45 +321,57 @@ def _serialize_documents(admin_client, docs: list[dict], role: str) -> list[dict
 
 
 def _serialize_clarifications(admin_client, project_id: str, role: str) -> list[dict]:
-    clars = (
-        admin_client.table("clarifications")
-        .select("*")
-        .eq("project_id", project_id)
-        .order("created_at", desc=True)
-        .execute()
-        .data
-        or []
-    )
-    answers = (
-        admin_client.table("clarification_answers")
-        .select("*")
-        .eq("project_id", project_id)
-        .order("created_at", desc=False)
-        .execute()
-        .data
-        or []
-    )
-    doc_ids = {str(a["document_id"]) for a in answers if a.get("document_id")}
-    docs_map: dict[str, dict] = {}
-    if doc_ids:
-        doc_rows = (
-            admin_client.table("project_documents")
-            .select("id, file_name, mime_type, file_size, visibility_scope")
-            .in_("id", sorted(doc_ids))
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_clars = pool.submit(
+            lambda: admin_client.table("clarifications")
+            .select("id, project_id, created_by, question_text, context_note, source_type, status, follow_up_of, resolved_at, created_at, updated_at")
+            .eq("project_id", project_id)
+            .order("created_at", desc=True)
             .execute()
             .data
             or []
         )
-        for d in doc_rows:
-            if role == "developer" or d.get("visibility_scope", "SHARED") == "SHARED":
-                docs_map[str(d["id"])] = d
+        f_ans = pool.submit(
+            lambda: admin_client.table("clarification_answers")
+            .select("id, clarification_id, project_id, answered_by, answer_text, document_id, created_at")
+            .eq("project_id", project_id)
+            .order("created_at", desc=False)
+            .execute()
+            .data
+            or []
+        )
+        clars = f_clars.result()
+        answers = f_ans.result()
 
+    doc_ids = {str(a["document_id"]) for a in answers if a.get("document_id")}
     user_ids: set[str] = set()
     for c in clars:
         user_ids.add(str(c["created_by"]))
     for a in answers:
         user_ids.add(str(a["answered_by"]))
-    user_map = _fetch_usernames_map(admin_client, user_ids)
+
+    docs_map: dict[str, dict] = {}
+    user_map: dict[str, dict] = {}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_docs = (
+            pool.submit(
+                lambda: admin_client.table("project_documents")
+                .select("id, file_name, mime_type, file_size, visibility_scope")
+                .in_("id", sorted(doc_ids))
+                .execute()
+                .data
+                or []
+            )
+            if doc_ids
+            else None
+        )
+        f_users = pool.submit(_fetch_usernames_map, admin_client, user_ids) if user_ids else None
+        if f_docs is not None:
+            for d in f_docs.result():
+                if role == "developer" or d.get("visibility_scope", "SHARED") == "SHARED":
+                    docs_map[str(d["id"])] = d
+        if f_users is not None:
+            user_map = f_users.result()
 
     answers_by_clar: dict[str, list[dict]] = {}
     for a in answers:
@@ -394,7 +425,10 @@ def _serialize_clarifications(admin_client, project_id: str, role: str) -> list[
 def _serialize_messages(admin_client, project_id: str, role: str) -> list[dict]:
     msgs = (
         admin_client.table("project_messages")
-        .select("*")
+        .select(
+            "id, project_id, sender_id, message_type, body, attachment_document_id, "
+            "summary_highlights, report_version, created_at"
+        )
         .eq("project_id", project_id)
         .order("created_at", desc=False)
         .execute()
@@ -402,22 +436,29 @@ def _serialize_messages(admin_client, project_id: str, role: str) -> list[dict]:
         or []
     )
     doc_ids = {str(m["attachment_document_id"]) for m in msgs if m.get("attachment_document_id")}
-    docs_map: dict[str, dict] = {}
-    if doc_ids:
-        doc_rows = (
-            admin_client.table("project_documents")
-            .select("id, file_name, mime_type, file_size, visibility_scope")
-            .in_("id", sorted(doc_ids))
-            .execute()
-            .data
-            or []
-        )
-        for d in doc_rows:
-            if role == "developer" or d.get("visibility_scope", "SHARED") == "SHARED":
-                docs_map[str(d["id"])] = d
-
     user_ids = {str(m["sender_id"]) for m in msgs if m.get("sender_id")}
-    user_map = _fetch_usernames_map(admin_client, user_ids)
+    docs_map: dict[str, dict] = {}
+    user_map: dict[str, dict] = {}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_docs = (
+            pool.submit(
+                lambda: admin_client.table("project_documents")
+                .select("id, file_name, mime_type, file_size, visibility_scope")
+                .in_("id", sorted(doc_ids))
+                .execute()
+                .data
+                or []
+            )
+            if doc_ids
+            else None
+        )
+        f_users = pool.submit(_fetch_usernames_map, admin_client, user_ids) if user_ids else None
+        if f_docs is not None:
+            for d in f_docs.result():
+                if role == "developer" or d.get("visibility_scope", "SHARED") == "SHARED":
+                    docs_map[str(d["id"])] = d
+        if f_users is not None:
+            user_map = f_users.result()
 
     out: list[dict] = []
     for m in msgs:
@@ -450,24 +491,27 @@ def _serialize_messages(admin_client, project_id: str, role: str) -> list[dict]:
 
 
 def _serialize_briefs(admin_client, project_id: str, role: str) -> dict:
-    brief_rows = (
-        admin_client.table("project_briefs")
-        .select("*")
-        .eq("project_id", project_id)
-        .limit(1)
-        .execute()
-        .data
-        or []
-    )
-    version_rows = (
-        admin_client.table("project_brief_versions")
-        .select("*")
-        .eq("project_id", project_id)
-        .order("version_number", desc=True)
-        .execute()
-        .data
-        or []
-    )
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_brief = pool.submit(
+            lambda: admin_client.table("project_briefs")
+            .select("id, project_id, current_version, latest_version_id, status, confirmed_by, confirmed_at, created_at, updated_at")
+            .eq("project_id", project_id)
+            .limit(1)
+            .execute()
+            .data
+            or []
+        )
+        f_vers = pool.submit(
+            lambda: admin_client.table("project_brief_versions")
+            .select("id, brief_id, project_id, version_number, kind, visibility_scope, title, summary, structured_content, document_id, approved_at, client_confirmed_at, client_change_note, created_at")
+            .eq("project_id", project_id)
+            .order("version_number", desc=True)
+            .execute()
+            .data
+            or []
+        )
+        brief_rows = f_brief.result()
+        version_rows = f_vers.result()
     # CRITICAL RULE (Section 16.5): Client NEVER sees draft/unapproved or DEVELOPER_ONLY versions
     visible_versions = [
         v
@@ -627,7 +671,10 @@ def list_project_documents(project_id: str):
 
         raw_docs = (
             admin_client.table("project_documents")
-            .select("*")
+            .select(
+                "id, project_id, uploaded_by, uploader_role, category, visibility_scope, "
+                "file_name, mime_type, file_size, description, created_at"
+            )
             .eq("project_id", project_id.strip())
             .order("created_at", desc=True)
             .execute()
@@ -645,7 +692,29 @@ def list_project_documents(project_id: str):
             )
         return jsonify({"error": "Unable to load project documents right now."}), 500
 
-    return jsonify({"documents": docs, "total": len(docs), "schema_ready": True}), 200
+    raw_limit = request.args.get("limit")
+    raw_offset = request.args.get("offset")
+    try:
+        limit = max(1, min(int(raw_limit), 100)) if raw_limit is not None else 50
+        offset = max(0, int(raw_offset)) if raw_offset is not None else 0
+    except ValueError:
+        return jsonify({"error": "Pagination parameters must be valid integers."}), 400
+
+    paged_docs = docs[offset : offset + limit]
+
+    return (
+        jsonify(
+            {
+                "documents": paged_docs,
+                "total": len(docs),
+                "limit": limit,
+                "offset": offset,
+                "has_more": (offset + len(paged_docs)) < len(docs),
+                "schema_ready": True,
+            }
+        ),
+        200,
+    )
 
 
 @workspace_bp.post("/projects/<project_id>/documents")
@@ -949,6 +1018,7 @@ def create_clarification(project_id: str):
         event_heading="New Clarification Question",
         summary_text=question_text[:400],
         action_hint="Open Clarifications in your Client Dashboard to answer or attach supporting documents.",
+        event_type="CLARIFICATION_ASKED",
     )
     return jsonify({"message": "Clarification question sent to the client.", "clarification": created_item, "email_sent": email_sent}), 201
 
@@ -1089,6 +1159,7 @@ def answer_clarification(project_id: str, clarification_id: str):
         event_heading="Clarification Answered by Client",
         summary_text=answer_text[:400],
         action_hint="Open Clarifications in your Developer Dashboard to review the response and any attached files.",
+        event_type="CLARIFICATION_ANSWERED",
     )
     return jsonify({"message": "Answer submitted.", "clarification": updated_item, "email_sent": email_sent}), 201
 
@@ -1293,6 +1364,7 @@ def send_project_message(project_id: str):
         event_heading="New Project Chat Message",
         summary_text=body[:300] if body else "A new project document attachment was shared in project chat.",
         action_hint="Open Messages in your ClarifyAI dashboard to reply and preview attachments.",
+        event_type="CHAT_MESSAGE",
     )
     return jsonify({"message": created_msg, "email_sent": email_sent}), 201
 

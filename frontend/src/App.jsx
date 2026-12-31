@@ -15,6 +15,9 @@ const ForgotPasswordPage = lazy(() =>
 const LoginPage = lazy(() =>
   import('./pages/LoginPage').then((m) => ({ default: m.LoginPage })),
 )
+const RecoverAccountPage = lazy(() =>
+  import('./pages/RecoverAccountPage').then((m) => ({ default: m.RecoverAccountPage })),
+)
 const RegisterPage = lazy(() =>
   import('./pages/RegisterPage').then((m) => ({ default: m.RegisterPage })),
 )
@@ -184,6 +187,7 @@ export function App() {
                 <Route path="/register" element={<RegisterPage />} />
                 <Route path="/login" element={<LoginPage />} />
                 <Route path="/forgot-password" element={<ForgotPasswordPage />} />
+                <Route path="/recover-account" element={<RecoverAccountPage />} />
                 <Route path="/reset-password" element={<ResetPasswordPage />} />
                 <Route
                   path="/dashboard"

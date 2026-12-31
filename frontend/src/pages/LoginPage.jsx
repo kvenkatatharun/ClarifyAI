@@ -399,6 +399,12 @@ export function LoginPage() {
               )}
               <SparkleEffect bursts={loginBursts.bursts} />
             </motion.button>
+
+            <div className="auth-secondary-actions" style={{ justifyContent: 'center' }}>
+              <Link to="/recover-account" className="auth-inline-link">
+                Forgot Registered Email? Recover Account
+              </Link>
+            </div>
           </motion.form>
         ) : (
           <motion.form

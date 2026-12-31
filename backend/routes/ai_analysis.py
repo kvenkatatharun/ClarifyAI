@@ -1,3 +1,6 @@
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+
 from flask import Blueprint, g, jsonify, request
 
 from ai_service import (
@@ -16,6 +19,7 @@ from email_service import (
     dispatch_email_async,
     send_workspace_notification_email,
 )
+from preferences_service import should_deliver_notification, should_mask_email_preview
 from rate_limit import rate_limit
 from routes.auth import require_role, require_verified_session
 from routes.projects import (
@@ -31,6 +35,23 @@ ai_bp = Blueprint("ai_analysis", __name__, url_prefix="/api")
 _REAL_SEND_AI_EMAIL = send_workspace_notification_email
 
 ALLOWED_RUN_MODES = {"INITIAL_ANALYSIS", "REANALYSIS", "FINAL_BRIEF"}
+
+_RUN_COLS = (
+    "id, project_id, run_mode, status, provider, model_name, attempt_number, "
+    "retry_of_run_id, based_on_report_id, input_snapshot, unreadable_documents, "
+    "error_code, error_message, retry_after_seconds, timeout_at, started_at, "
+    "completed_at, created_at"
+)
+_REPORT_COLS = (
+    "id, project_id, run_id, version_number, report_kind, status, visibility_scope, "
+    "title, summary, structured_content, suggested_questions, unreadable_documents, "
+    "pdf_document_id, brief_version_id, sent_message_id, edited_at, approved_at, "
+    "sent_at, created_at, updated_at"
+)
+_BRIEF_COLS = (
+    "id, project_id, current_version, latest_version_id, status, confirmed_by, "
+    "confirmed_at, created_at, updated_at"
+)
 
 
 def _json_body() -> dict:
@@ -59,8 +80,13 @@ def _send_email_safe(
     event_heading: str,
     summary_text: str,
     action_hint: str,
+    event_type: str = "AI_REPORT",
 ) -> bool:
     try:
+        if not should_deliver_notification(
+            admin_client, str(recipient_id), event_type=event_type, channel="email"
+        ):
+            return False
         rows = (
             admin_client.table("profiles")
             .select("id, username, email")
@@ -72,13 +98,18 @@ def _send_email_safe(
         )
         if not rows or not rows[0].get("email"):
             return False
+        safe_summary = (
+            "A new AI analysis or brief update is available in your ClarifyAI workspace."
+            if should_mask_email_preview(admin_client, str(recipient_id))
+            else summary_text
+        )
         mail_kwargs = {
             "to_email": rows[0]["email"],
             "recipient_username": rows[0]["username"],
             "actor_username": actor_username,
             "project_title": project_title,
             "event_heading": event_heading,
-            "summary_text": summary_text,
+            "summary_text": safe_summary,
             "action_hint": action_hint,
         }
         if send_workspace_notification_email is _REAL_SEND_AI_EMAIL:
@@ -144,6 +175,11 @@ def _serialize_report(rep: dict) -> dict:
 def get_project_ai_status(project_id: str):
     ctx = g.auth_context
     developer_id = str(ctx["profile"]["id"])
+    lightweight = str(request.args.get("poll") or request.args.get("light") or "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
 
     try:
         admin_client = create_admin_client()
@@ -157,37 +193,79 @@ def get_project_ai_status(project_id: str):
         if err:
             return err
 
-        recover_stale_ai_runs(admin_client, project_id=project_id.strip())
+        pid = project_id.strip()
 
-        runs = (
-            admin_client.table("ai_analysis_runs")
-            .select("*")
-            .eq("project_id", project_id.strip())
-            .order("created_at", desc=True)
-            .limit(20)
-            .execute()
-            .data
-            or []
-        )
-        reports = (
-            admin_client.table("ai_analysis_reports")
-            .select("*")
-            .eq("project_id", project_id.strip())
-            .order("created_at", desc=True)
-            .limit(25)
-            .execute()
-            .data
-            or []
-        )
-        brief_rows = (
-            admin_client.table("project_briefs")
-            .select("*")
-            .eq("project_id", project_id.strip())
-            .limit(1)
-            .execute()
-            .data
-            or []
-        )
+        if lightweight:
+            runs = (
+                admin_client.table("ai_analysis_runs")
+                .select(_RUN_COLS)
+                .eq("project_id", pid)
+                .order("created_at", desc=True)
+                .limit(20)
+                .execute()
+                .data
+                or []
+            )
+            now_dt = _now_utc()
+            has_overdue = False
+            for r in runs:
+                if r.get("status") in {"QUEUED", "RUNNING"} and r.get("timeout_at"):
+                    try:
+                        t_dt = datetime.fromisoformat(str(r["timeout_at"]).replace("Z", "+00:00"))
+                        if t_dt <= now_dt:
+                            has_overdue = True
+                            break
+                    except ValueError:
+                        continue
+            if has_overdue:
+                recover_stale_ai_runs(admin_client, project_id=pid)
+                runs = (
+                    admin_client.table("ai_analysis_runs")
+                    .select(_RUN_COLS)
+                    .eq("project_id", pid)
+                    .order("created_at", desc=True)
+                    .limit(20)
+                    .execute()
+                    .data
+                    or []
+                )
+            reports = []
+            brief_rows = []
+        else:
+            recover_stale_ai_runs(admin_client, project_id=pid)
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                f_runs = pool.submit(
+                    lambda: admin_client.table("ai_analysis_runs")
+                    .select(_RUN_COLS)
+                    .eq("project_id", pid)
+                    .order("created_at", desc=True)
+                    .limit(20)
+                    .execute()
+                    .data
+                    or []
+                )
+                f_reports = pool.submit(
+                    lambda: admin_client.table("ai_analysis_reports")
+                    .select(_REPORT_COLS)
+                    .eq("project_id", pid)
+                    .order("created_at", desc=True)
+                    .limit(25)
+                    .execute()
+                    .data
+                    or []
+                )
+                f_briefs = pool.submit(
+                    lambda: admin_client.table("project_briefs")
+                    .select(_BRIEF_COLS)
+                    .eq("project_id", pid)
+                    .limit(1)
+                    .execute()
+                    .data
+                    or []
+                )
+                runs = f_runs.result()
+                reports = f_reports.result()
+                brief_rows = f_briefs.result()
     except ConfigError as exc:
         return jsonify({"error": str(exc)}), 503
     except Exception as exc:
@@ -209,6 +287,21 @@ def get_project_ai_status(project_id: str):
 
     serialized_runs = [_serialize_run(r) for r in runs]
     active_run = next((r for r in serialized_runs if r["status"] in {"QUEUED", "RUNNING"}), None)
+
+    if lightweight:
+        return (
+            jsonify(
+                {
+                    "ai_config": Config.ai_status_summary(),
+                    "schema_ready": True,
+                    "lightweight": True,
+                    "project_status": project.get("status"),
+                    "runs": serialized_runs,
+                    "active_run": active_run,
+                }
+            ),
+            200,
+        )
 
     return (
         jsonify(
@@ -312,6 +405,7 @@ def start_project_ai_analysis(project_id: str):
                 based_on_report_id=str(based_on_report["id"]) if based_on_report else None,
                 snapshot_summary=context_preview["snapshot_summary"],
                 unreadable_docs=context_preview["unreadable_documents"],
+                preassembled_context=context_preview,
             )
         except Exception as ins_exc:
             msg = str(ins_exc).lower()
@@ -653,6 +747,7 @@ def send_ai_suggested_questions(project_id: str, report_id: str):
         event_heading="New Clarification Questions",
         summary_text=f"{len(inserted)} developer-reviewed clarification question(s) are waiting for your answers.",
         action_hint="Open Clarifications in your Client Dashboard to answer or attach supporting documents.",
+        event_type="CLARIFICATION_ASKED",
     )
     return (
         jsonify(
@@ -1038,6 +1133,7 @@ def send_report_to_client(project_id: str, report_id: str):
             f"Version v{ver_num} is now available inside your ClarifyAI Project Chat and Project Briefs."
         ),
         action_hint="Sign in and open Messages or Project Briefs to preview and download the PDF.",
+        event_type=msg_type,
     )
     return (
         jsonify(
@@ -1249,6 +1345,7 @@ def confirm_project_brief_version(project_id: str, version_id: str):
         event_heading="Project Requirements Confirmed",
         summary_text=f"{profile['username']} clicked Confirm Requirements on brief version v{bv.get('version_number')}.",
         action_hint="Open Project Briefs or My Projects in your Developer Dashboard.",
+        event_type="BRIEF_CONFIRMED",
     )
     return (
         jsonify(
@@ -1364,6 +1461,7 @@ def request_project_brief_changes(project_id: str, version_id: str):
         event_heading="Client Requested Brief Changes",
         summary_text=note[:350],
         action_hint="Open AI Analysis to re-analyze with the client's feedback and publish a new version.",
+        event_type="BRIEF_CHANGES_REQUESTED",
     )
     return (
         jsonify(

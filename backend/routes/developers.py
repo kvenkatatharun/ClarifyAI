@@ -6,8 +6,9 @@ import uuid
 from flask import Blueprint, g, jsonify, request
 
 from config import ConfigError
+from preferences_service import sync_developer_privacy_from_profile
 from rate_limit import rate_limit
-from routes.auth import require_role
+from routes.auth import require_role, update_account_username
 from supabase_client import create_admin_client
 
 developers_bp = Blueprint("developers", __name__, url_prefix="/api")
@@ -50,8 +51,20 @@ def _is_missing_schema_error(exc: Exception) -> bool:
     msg = str(exc).lower()
     return (
         "pgrst205" in msg
+        or "pgrst204" in msg
+        or "42703" in msg
         or "could not find the table" in msg
-        or "relation" in msg and "does not exist" in msg
+        or ("column" in msg and ("does not exist" in msg or "could not find" in msg))
+        or ("relation" in msg and "does not exist" in msg)
+    )
+
+
+def _is_missing_column_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return (
+        "pgrst204" in msg
+        or "42703" in msg
+        or ("column" in msg and ("does not exist" in msg or "could not find" in msg))
     )
 
 
@@ -142,17 +155,33 @@ def _fetch_developer_bundle(
         return {}
 
     def q_profiles():
-        return (
-            admin_client.table("developer_profiles")
-            .select(
-                "user_id, headline, about, experience_level, specialization, tools, "
-                "avatar_path, is_listed, visibility_settings, created_at, updated_at"
+        try:
+            return (
+                admin_client.table("developer_profiles")
+                .select(
+                    "user_id, headline, about, experience_level, specialization, tools, "
+                    "current_company, city_name, present_address, "
+                    "avatar_path, is_listed, visibility_settings, created_at, updated_at"
+                )
+                .in_("user_id", developer_ids)
+                .execute()
+                .data
+                or []
             )
-            .in_("user_id", developer_ids)
-            .execute()
-            .data
-            or []
-        )
+        except Exception as exc:
+            if not _is_missing_column_error(exc):
+                raise
+            return (
+                admin_client.table("developer_profiles")
+                .select(
+                    "user_id, headline, about, experience_level, specialization, tools, "
+                    "avatar_path, is_listed, visibility_settings, created_at, updated_at"
+                )
+                .in_("user_id", developer_ids)
+                .execute()
+                .data
+                or []
+            )
 
     def q_langs():
         return (
@@ -274,43 +303,89 @@ def _fetch_developer_bundle(
     return bundle
 
 
-def _completed_projects_count_map(admin_client, developer_ids: list[str]) -> dict[str, int]:
-    """Return real COMPLETED project counts per developer from project_members + projects."""
-    counts = {str(uid): 0 for uid in developer_ids}
+def _developer_lifecycle_stats_map(admin_client, developer_ids: list[str]) -> dict[str, dict[str, int]]:
+    """Return dynamic per-developer assigned project lifecycle statistics from project_members + projects."""
+    stats = {
+        str(uid): {
+            "total_assigned_projects": 0,
+            "completed_projects": 0,
+            "active_projects": 0,
+            "pending_projects": 0,
+            "cancelled_projects": 0,
+        }
+        for uid in developer_ids
+    }
     if not developer_ids:
-        return counts
+        return stats
     try:
-        members = (
-            admin_client.table("project_members")
-            .select("project_id, developer_id")
-            .in_("developer_id", developer_ids)
-            .execute()
-            .data
-            or []
-        )
-        if not members:
-            return counts
-        project_ids = list({str(m["project_id"]) for m in members if m.get("project_id")})
-        if not project_ids:
-            return counts
-        completed_rows = (
-            admin_client.table("projects")
-            .select("id")
-            .in_("id", project_ids)
-            .eq("status", "COMPLETED")
-            .execute()
-            .data
-            or []
-        )
-        completed_ids = {str(r["id"]) for r in completed_rows}
+        def q_members():
+            return (
+                admin_client.table("project_members")
+                .select("project_id, developer_id")
+                .in_("developer_id", developer_ids)
+                .execute()
+                .data
+                or []
+            )
+
+        def q_projects():
+            try:
+                return (
+                    admin_client.table("projects")
+                    .select("id, status, developer_started_at")
+                    .in_("status", ["ACTIVE", "COMPLETED", "CANCELLED"])
+                    .execute()
+                    .data
+                    or []
+                )
+            except Exception as exc:
+                if not _is_missing_column_error(exc):
+                    raise
+                return (
+                    admin_client.table("projects")
+                    .select("id, status")
+                    .in_("status", ["ACTIVE", "COMPLETED", "CANCELLED"])
+                    .execute()
+                    .data
+                    or []
+                )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_mem = pool.submit(q_members)
+            f_proj = pool.submit(q_projects)
+            members = f_mem.result()
+            proj_rows = f_proj.result()
+
+        proj_by_id = {str(r["id"]): r for r in proj_rows}
         for m in members:
             pid = str(m.get("project_id", ""))
             did = str(m.get("developer_id", ""))
-            if pid in completed_ids and did in counts:
-                counts[did] += 1
+            proj = proj_by_id.get(pid)
+            if not proj or did not in stats:
+                continue
+            status = str(proj.get("status") or "").upper()
+            if status == "DRAFT":
+                continue
+            entry = stats[did]
+            entry["total_assigned_projects"] += 1
+            if status == "COMPLETED":
+                entry["completed_projects"] += 1
+            elif status == "CANCELLED":
+                entry["cancelled_projects"] += 1
+            elif status == "ACTIVE":
+                if proj.get("developer_started_at"):
+                    entry["active_projects"] += 1
+                else:
+                    entry["pending_projects"] += 1
     except Exception:
-        return counts
-    return counts
+        return stats
+    return stats
+
+
+def _completed_projects_count_map(admin_client, developer_ids: list[str]) -> dict[str, int]:
+    """Return real COMPLETED project counts per developer from project_members + projects."""
+    stats_map = _developer_lifecycle_stats_map(admin_client, developer_ids)
+    return {uid: entry["completed_projects"] for uid, entry in stats_map.items()}
 
 
 def _completed_projects_count(admin_client, user_id: str) -> int:
@@ -324,6 +399,8 @@ def _build_public_developer_view(
     include_full: bool = False,
     completed_count: int | None = None,
     avatar_url_override: str | None = None,
+    stats_override: dict[str, int] | None = None,
+    include_lifecycle_stats: bool = False,
 ) -> dict:
     """
     Build a strictly privacy-safe public developer object.
@@ -348,12 +425,28 @@ def _build_public_developer_view(
     skills = list(dev_data.get("skills") or []) if vis["skills"] else []
 
     if vis["stats"]:
-        resolved_completed = (
-            completed_count
-            if completed_count is not None
-            else _completed_projects_count(admin_client, str(base_profile["id"]))
-        )
-        stats = {"completed_projects": resolved_completed}
+        if stats_override is not None:
+            resolved_completed = int(stats_override.get("completed_projects", 0))
+            stats = {"completed_projects": resolved_completed}
+            if include_lifecycle_stats:
+                stats["pending_projects"] = int(stats_override.get("pending_projects", 0))
+                stats["active_projects"] = int(stats_override.get("active_projects", 0))
+        elif include_lifecycle_stats:
+            live = _developer_lifecycle_stats_map(admin_client, [str(base_profile["id"])]).get(
+                str(base_profile["id"]), {}
+            )
+            stats = {
+                "completed_projects": int(live.get("completed_projects", 0)),
+                "pending_projects": int(live.get("pending_projects", 0)),
+                "active_projects": int(live.get("active_projects", 0)),
+            }
+        else:
+            resolved_completed = (
+                completed_count
+                if completed_count is not None
+                else _completed_projects_count(admin_client, str(base_profile["id"]))
+            )
+            stats = {"completed_projects": resolved_completed}
     else:
         stats = None
 
@@ -394,13 +487,26 @@ def _build_own_developer_response(admin_client, base_profile: dict, dev_data: di
     vis = _normalize_visibility(dp.get("visibility_settings"))
     avatar_url = _create_signed_avatar_url(admin_client, dp.get("avatar_path"))
 
-    completed_count = _completed_projects_count(admin_client, str(base_profile["id"]))
+    uid = str(base_profile["id"])
+    full_stats = _developer_lifecycle_stats_map(admin_client, [uid]).get(
+        uid,
+        {
+            "total_assigned_projects": 0,
+            "completed_projects": 0,
+            "active_projects": 0,
+            "pending_projects": 0,
+            "cancelled_projects": 0,
+        },
+    )
     editable = {
         "username": base_profile.get("username", ""),
         "headline": dp.get("headline", ""),
         "about": dp.get("about", ""),
         "experience_level": dp.get("experience_level", ""),
         "specialization": dp.get("specialization", ""),
+        "current_company": dp.get("current_company", ""),
+        "city_name": dp.get("city_name", ""),
+        "present_address": dp.get("present_address", ""),
         "languages": list(dev_data.get("languages") or []),
         "frameworks": list(dev_data.get("frameworks") or []),
         "tools": list(dp.get("tools") or []),
@@ -414,9 +520,7 @@ def _build_own_developer_response(admin_client, base_profile: dict, dev_data: di
         "is_listed": bool(dp.get("is_listed", True)),
         "visibility_settings": vis,
         "profile_exists": exists,
-        "stats": {
-            "completed_projects": completed_count,
-        },
+        "stats": full_stats,
     }
 
     public_preview = (
@@ -425,8 +529,9 @@ def _build_own_developer_response(admin_client, base_profile: dict, dev_data: di
             base_profile,
             dev_data,
             include_full=True,
-            completed_count=completed_count,
             avatar_url_override=avatar_url or "",
+            stats_override=full_stats,
+            include_lifecycle_stats=True,
         )
         if editable["is_listed"]
         else None
@@ -476,6 +581,9 @@ def update_own_developer_profile():
     about = str(body.get("about", "")).strip()
     specialization = str(body.get("specialization", "")).strip()
     experience_level = str(body.get("experience_level", "")).strip()
+    current_company = str(body.get("current_company", "")).strip()
+    city_name = str(body.get("city_name", "")).strip()
+    present_address = str(body.get("present_address", "")).strip()
     is_listed = bool(body.get("is_listed", True))
 
     if len(headline) > 140:
@@ -484,6 +592,12 @@ def update_own_developer_profile():
         return jsonify({"error": "About section must be 2500 characters or fewer."}), 400
     if len(specialization) > 120:
         return jsonify({"error": "Specialization must be 120 characters or fewer."}), 400
+    if len(current_company) > 140:
+        return jsonify({"error": "Current company must be 140 characters or fewer."}), 400
+    if len(city_name) > 100:
+        return jsonify({"error": "City name must be 100 characters or fewer."}), 400
+    if len(present_address) > 500:
+        return jsonify({"error": "Present address must be 500 characters or fewer."}), 400
     if experience_level not in ALLOWED_EXPERIENCE_LEVELS:
         allowed_non_empty = [lvl for lvl in ALLOWED_EXPERIENCE_LEVELS if lvl]
         return (
@@ -576,6 +690,17 @@ def update_own_developer_profile():
 
     try:
         admin_client = create_admin_client()
+        updated_base_profile = dict(ctx["profile"])
+        if "username" in body:
+            requested_username = str(body.get("username") or "").strip()
+            if requested_username != str(updated_base_profile.get("username") or "").strip():
+                clean_user, u_err, u_code = update_account_username(
+                    admin_client, user_id, requested_username
+                )
+                if u_err:
+                    return jsonify({"error": u_err}), u_code
+                updated_base_profile["username"] = clean_user
+
         existing_rows = (
             admin_client.table("developer_profiles")
             .select("avatar_path, visibility_settings")
@@ -588,19 +713,46 @@ def update_own_developer_profile():
         existing_vis = existing_rows[0].get("visibility_settings") if existing_rows else None
         visibility = _normalize_visibility(body.get("visibility_settings"), existing=existing_vis)
 
-        admin_client.table("developer_profiles").upsert(
-            {
-                "user_id": user_id,
-                "headline": headline,
-                "about": about,
-                "experience_level": experience_level,
-                "specialization": specialization,
-                "tools": tools,
-                "is_listed": is_listed,
-                "visibility_settings": visibility,
-            },
-            on_conflict="user_id",
-        ).execute()
+        upsert_payload = {
+            "user_id": user_id,
+            "headline": headline,
+            "about": about,
+            "experience_level": experience_level,
+            "specialization": specialization,
+            "current_company": current_company,
+            "city_name": city_name,
+            "present_address": present_address,
+            "tools": tools,
+            "is_listed": is_listed,
+            "visibility_settings": visibility,
+        }
+        try:
+            admin_client.table("developer_profiles").upsert(
+                upsert_payload,
+                on_conflict="user_id",
+            ).execute()
+        except Exception as up_exc:
+            if not _is_missing_column_error(up_exc):
+                raise
+            if current_company or city_name or present_address:
+                return (
+                    jsonify(
+                        {
+                            "error": "Database migration phase9_profile_enhancement_migration.sql must be executed in Supabase SQL Editor to save Current Company, City, or Address.",
+                            "code": "SCHEMA_MISSING",
+                        }
+                    ),
+                    503,
+                )
+            fallback_payload = {
+                k: v
+                for k, v in upsert_payload.items()
+                if k not in {"current_company", "city_name", "present_address"}
+            }
+            admin_client.table("developer_profiles").upsert(
+                fallback_payload,
+                on_conflict="user_id",
+            ).execute()
 
         # Replace normalized child lists cleanly without duplicates
         for tbl, values in (
@@ -630,6 +782,12 @@ def update_own_developer_profile():
             ).execute()
 
         bundle = _fetch_developer_bundle(admin_client, [user_id])
+        sync_developer_privacy_from_profile(
+            admin_client,
+            user_id,
+            is_listed=is_listed,
+            visibility_settings=visibility,
+        )
     except ConfigError as exc:
         return jsonify({"error": str(exc)}), 503
     except Exception as exc:
@@ -645,8 +803,14 @@ def update_own_developer_profile():
             )
         return jsonify({"error": "Unable to save developer profile right now."}), 500
 
-    res = _build_own_developer_response(admin_client, ctx["profile"], bundle[user_id])
+    res = _build_own_developer_response(admin_client, updated_base_profile, bundle[user_id])
     res["message"] = "Developer profile updated successfully."
+    res["user"] = {
+        "id": updated_base_profile["id"],
+        "username": updated_base_profile["username"],
+        "email": updated_base_profile["email"],
+        "role": "developer",
+    }
     return jsonify(res), 200
 
 
@@ -685,6 +849,12 @@ def update_developer_visibility():
         ).execute()
 
         bundle = _fetch_developer_bundle(admin_client, [user_id])
+        sync_developer_privacy_from_profile(
+            admin_client,
+            user_id,
+            is_listed=is_listed,
+            visibility_settings=visibility,
+        )
     except ConfigError as exc:
         return jsonify({"error": str(exc)}), 503
     except Exception as exc:

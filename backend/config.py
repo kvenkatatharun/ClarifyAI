@@ -23,6 +23,7 @@ class Config:
     GMAIL_APP_PASSWORD: str = os.getenv("GMAIL_APP_PASSWORD", "").strip()
 
     FRONTEND_URL: str = os.getenv("FRONTEND_URL", "http://localhost:5173").strip().rstrip("/")
+    CORS_ORIGINS: str = os.getenv("CORS_ORIGINS", "").strip()
     TIMEZONE: str = "Asia/Kolkata"
 
     OTP_EXPIRY_SECONDS: int = int(os.getenv("OTP_EXPIRY_SECONDS", "300"))
@@ -40,8 +41,18 @@ class Config:
     AI_TIMEOUT_SECONDS: int = int(os.getenv("AI_TIMEOUT_SECONDS", "180"))
     AI_THINKING_BUDGET: int = int(os.getenv("AI_THINKING_BUDGET", "512"))
 
+    HOST: str = os.getenv("HOST", "127.0.0.1").strip() or "127.0.0.1"
     PORT: int = int(os.getenv("PORT", "5000"))
     DEBUG: bool = os.getenv("FLASK_DEBUG", "false").lower() == "true"
+
+    @classmethod
+    def allowed_cors_origins(cls) -> list[str]:
+        origins: list[str] = []
+        for candidate in [cls.FRONTEND_URL, *cls.CORS_ORIGINS.split(",")]:
+            cleaned = candidate.strip().rstrip("/")
+            if cleaned and cleaned != "*" and cleaned not in origins:
+                origins.append(cleaned)
+        return origins or ["http://localhost:5173"]
 
     @classmethod
     def missing_keys(cls) -> list[str]:

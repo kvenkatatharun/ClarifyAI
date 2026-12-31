@@ -589,3 +589,494 @@ def send_workspace_notification_email(
         html_doc,
         text_body,
     )
+
+
+def send_email_verification_otp_email(
+    to_email: str,
+    username: str,
+    otp_code: str,
+    expiry_seconds: int,
+    purpose_title: str,
+    context_summary: str,
+    role: str = "client",
+) -> None:
+    """Send a time-limited verification OTP for email change, backup verification, or recovery."""
+    safe_user = html.escape(username)
+    safe_otp = html.escape(otp_code)
+    safe_purpose = html.escape(purpose_title)
+    safe_summary = html.escape(context_summary)
+    role_name = _role_label(role)
+    expiry_minutes = max(1, round(expiry_seconds / 60))
+
+    body_html = f"""
+      <p style="margin:0 0 14px;font-size:15px;line-height:1.65;color:#173A68;">
+        Hello <strong>{safe_user}</strong>,
+      </p>
+      <p style="margin:0 0 18px;font-size:15px;line-height:1.65;color:#5B6B84;">
+        {safe_summary}
+      </p>
+      <div style="text-align:center;padding:22px 18px;border-radius:18px;background-color:#FFF2E7;border:2px solid #F2A65A;margin:0 0 22px;">
+        <div style="font-size:11px;font-weight:700;letter-spacing:0.12em;text-transform:uppercase;color:#B45F14;margin-bottom:8px;">
+          {safe_purpose} ({role_name})
+        </div>
+        <div style="font-size:30px;font-weight:800;letter-spacing:0.22em;color:#173A68;font-family:'Courier New',monospace;">
+          {safe_otp}
+        </div>
+      </div>
+      <p style="margin:0 0 10px;font-size:13px;line-height:1.6;color:#5B6B84;">
+        This code expires in approximately <strong style="color:#173A68;">{expiry_minutes} minutes</strong> and can only be used once.
+      </p>
+      <p style="margin:0;font-size:13px;line-height:1.6;color:#5B6B84;">
+        Never share this code with anyone. If you did not initiate this action, secure your account immediately.
+      </p>
+    """
+    html_doc = _build_email_shell(
+        title=f"ClarifyAI — {purpose_title}",
+        subtitle=f"One-time security verification for your {role_name} account.",
+        body_html=body_html,
+    )
+    text_body = (
+        f"Hello {username},\n\n"
+        f"{context_summary}\n\n"
+        f"Your ClarifyAI verification code is: {otp_code}\n\n"
+        f"This code expires in approximately {expiry_minutes} minutes and works once.\n"
+        "If you did not initiate this action, secure your account immediately."
+    )
+    _send_html_email(
+        to_email,
+        f"ClarifyAI Security Verification — {purpose_title}",
+        html_doc,
+        text_body,
+    )
+
+
+def send_primary_email_change_initiated_email(
+    to_old_email: str,
+    username: str,
+    new_email: str,
+    formatted_ist_time: str,
+    role: str = "client",
+) -> None:
+    """Alert the current primary email when a primary email change request starts."""
+    safe_user = html.escape(username)
+    safe_new = html.escape(new_email)
+    safe_time = html.escape(formatted_ist_time)
+    role_name = _role_label(role)
+
+    body_html = f"""
+      <p style="margin:0 0 14px;font-size:15px;line-height:1.65;color:#173A68;">
+        Hello <strong>{safe_user}</strong>,
+      </p>
+      <p style="margin:0 0 18px;font-size:15px;line-height:1.65;color:#5B6B84;">
+        A request was initiated to change the primary registered email for your ClarifyAI <strong style="color:#173A68;">{role_name}</strong> account to <strong style="color:#173A68;">{safe_new}</strong>.
+      </p>
+      <div style="padding:16px 18px;border-radius:16px;background-color:#EDF3FC;border:1px solid #D3E2F7;margin:0 0 18px;">
+        <div style="font-size:13px;line-height:1.6;color:#173A68;">
+          <strong>Status:</strong> Awaiting OTP ownership verification on {safe_new}.<br />
+          <strong>Initiated at (Asia/Kolkata):</strong> {safe_time}
+        </div>
+      </div>
+      <p style="margin:0;font-size:13px;line-height:1.6;color:#5B6B84;">
+        Your primary email will remain unchanged until verification is completed. If you did not authorize this request, cancel it inside Settings and reset your password immediately.
+      </p>
+    """
+    html_doc = _build_email_shell(
+        title="Primary Email Change Initiated",
+        subtitle="Security notice for your ClarifyAI account.",
+        body_html=body_html,
+    )
+    text_body = (
+        f"Hello {username},\n\n"
+        f"A request was initiated on {formatted_ist_time} to change your primary ClarifyAI email to {new_email}.\n"
+        "Nothing changes until OTP verification is completed. If this was not you, cancel the request in Settings and reset your password immediately."
+    )
+    _send_html_email(
+        to_old_email,
+        "ClarifyAI Security Alert — Primary Email Change Initiated",
+        html_doc,
+        text_body,
+    )
+
+
+def send_primary_email_changed_email(
+    to_email: str,
+    username: str,
+    old_email: str,
+    new_email: str,
+    formatted_ist_time: str,
+    role: str = "client",
+    is_recovery: bool = False,
+) -> None:
+    """Confirm primary email change (via Settings or Verified Backup Recovery)."""
+    safe_user = html.escape(username)
+    safe_old = html.escape(old_email)
+    safe_new = html.escape(new_email)
+    safe_time = html.escape(formatted_ist_time)
+    role_name = _role_label(role)
+    method_label = "Verified Backup Email Recovery" if is_recovery else "Verified Settings Change"
+
+    body_html = f"""
+      <p style="margin:0 0 14px;font-size:15px;line-height:1.65;color:#173A68;">
+        Hello <strong>{safe_user}</strong>,
+      </p>
+      <p style="margin:0 0 18px;font-size:15px;line-height:1.65;color:#5B6B84;">
+        Your ClarifyAI <strong style="color:#173A68;">{role_name}</strong> primary registered email has been updated.
+      </p>
+      <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="border-radius:16px;background-color:#FFF2E7;border:1px solid #F2A65A;margin:0 0 20px;">
+        <tr>
+          <td style="padding:16px 20px;font-size:14px;line-height:1.65;color:#173A68;">
+            <strong>Method:</strong> {html.escape(method_label)}<br />
+            <strong>Previous Primary Email:</strong> {safe_old}<br />
+            <strong>New Primary Email:</strong> {safe_new}<br />
+            <strong>Completed at (Asia/Kolkata):</strong> {safe_time}
+          </td>
+        </tr>
+      </table>
+      <p style="margin:0;font-size:13px;line-height:1.6;color:#5B6B84;">
+        All future logins, OTP codes, and project/security notifications will now use <strong>{safe_new}</strong>. Your user ID and existing projects remain intact.
+      </p>
+    """
+    html_doc = _build_email_shell(
+        title="Primary Email Successfully Updated",
+        subtitle="Account identity synchronized across ClarifyAI.",
+        body_html=body_html,
+    )
+    text_body = (
+        f"Hello {username},\n\n"
+        f"Your ClarifyAI {role_name} primary email changed from {old_email} to {new_email} ({method_label}) at {formatted_ist_time}.\n"
+        f"All future sign-ins, OTPs, and notifications will go to {new_email}. Your user UUID and projects remain unchanged."
+    )
+    _send_html_email(
+        to_email,
+        "ClarifyAI Security Alert — Primary Email Changed",
+        html_doc,
+        text_body,
+    )
+
+
+def send_backup_email_event_email(
+    to_email: str,
+    username: str,
+    backup_email: str,
+    event_heading: str,
+    summary_text: str,
+    formatted_ist_time: str,
+    role: str = "client",
+) -> None:
+    """Send security alerts for backup email added, updated, verified, or removed."""
+    safe_user = html.escape(username)
+    safe_backup = html.escape(backup_email)
+    safe_heading = html.escape(event_heading)
+    safe_summary = html.escape(summary_text)
+    safe_time = html.escape(formatted_ist_time)
+    role_name = _role_label(role)
+
+    body_html = f"""
+      <p style="margin:0 0 14px;font-size:15px;line-height:1.65;color:#173A68;">
+        Hello <strong>{safe_user}</strong>,
+      </p>
+      <p style="margin:0 0 18px;font-size:15px;line-height:1.65;color:#5B6B84;">
+        {safe_summary}
+      </p>
+      <div style="padding:16px 18px;border-radius:16px;background-color:#EDF3FC;border:1px solid #D3E2F7;margin:0 0 18px;">
+        <div style="font-size:11px;font-weight:700;letter-spacing:0.08em;text-transform:uppercase;color:#B45F14;margin-bottom:6px;">
+          {safe_heading} ({role_name})
+        </div>
+        <div style="font-size:13px;line-height:1.6;color:#173A68;">
+          <strong>Backup Email:</strong> {safe_backup}<br />
+          <strong>Recorded at (Asia/Kolkata):</strong> {safe_time}
+        </div>
+      </div>
+      <p style="margin:0;font-size:13px;line-height:1.6;color:#5B6B84;">
+        Only a verified backup email can be used for account recovery. If you did not authorize this update, review your Email Services settings immediately.
+      </p>
+    """
+    html_doc = _build_email_shell(
+        title=f"ClarifyAI — {event_heading}",
+        subtitle="Backup recovery email security update.",
+        body_html=body_html,
+    )
+    text_body = (
+        f"Hello {username},\n\n"
+        f"{summary_text}\n"
+        f"Backup Email: {backup_email}\n"
+        f"Time: {formatted_ist_time}"
+    )
+    _send_html_email(
+        to_email,
+        f"ClarifyAI Security Alert — {event_heading}",
+        html_doc,
+        text_body,
+    )
+
+
+def send_account_recovery_alert_email(
+    to_email: str,
+    username: str,
+    event_heading: str,
+    summary_text: str,
+    formatted_ist_time: str,
+) -> None:
+    """Notify relevant verified addresses when account recovery starts or completes."""
+    safe_user = html.escape(username)
+    safe_heading = html.escape(event_heading)
+    safe_summary = html.escape(summary_text)
+    safe_time = html.escape(formatted_ist_time)
+
+    body_html = f"""
+      <p style="margin:0 0 14px;font-size:15px;line-height:1.65;color:#173A68;">
+        Hello <strong>{safe_user}</strong>,
+      </p>
+      <p style="margin:0 0 18px;font-size:15px;line-height:1.65;color:#5B6B84;">
+        {safe_summary}
+      </p>
+      <div style="padding:16px 18px;border-radius:16px;background-color:#FFF2E7;border:1px solid #F2A65A;margin:0 0 18px;">
+        <div style="font-size:12px;font-weight:700;text-transform:uppercase;color:#B45F14;margin-bottom:4px;">
+          {safe_heading}
+        </div>
+        <div style="font-size:13px;color:#173A68;">
+          <strong>Time (Asia/Kolkata):</strong> {safe_time}
+        </div>
+      </div>
+      <p style="margin:0;font-size:13px;line-height:1.6;color:#5B6B84;">
+        If you did not perform this recovery action, reset your password and review your account security settings immediately.
+      </p>
+    """
+    html_doc = _build_email_shell(
+        title=f"ClarifyAI — {event_heading}",
+        subtitle="Account recovery security notice.",
+        body_html=body_html,
+    )
+    text_body = (
+        f"Hello {username},\n\n"
+        f"{summary_text}\n"
+        f"Event: {event_heading}\n"
+        f"Time: {formatted_ist_time}"
+    )
+    _send_html_email(
+        to_email,
+        f"ClarifyAI Security Alert — {event_heading}",
+        html_doc,
+        text_body,
+    )
+
+
+def send_password_changed_email(
+    to_email: str,
+    username: str,
+    formatted_ist_time: str,
+    role: str = "client",
+    via_recovery: bool = False,
+) -> None:
+    """Mandatory security alert sent to registered primary email when password changes."""
+    safe_user = html.escape(username)
+    safe_time = html.escape(formatted_ist_time)
+    role_name = _role_label(role)
+    method_text = (
+        "via the verified Forgot Password reset flow"
+        if via_recovery
+        else "from your ClarifyAI Account Settings"
+    )
+    session_note = (
+        "All existing verified sessions were signed out for your protection."
+        if via_recovery
+        else "All other active devices and sessions were signed out while keeping your current session active."
+    )
+
+    body_html = f"""
+      <p style="margin:0 0 14px;font-size:15px;line-height:1.65;color:#173A68;">
+        Hello <strong>{safe_user}</strong>,
+      </p>
+      <p style="margin:0 0 18px;font-size:15px;line-height:1.65;color:#5B6B84;">
+        The password for your ClarifyAI <strong style="color:#173A68;">{role_name}</strong> account was changed {html.escape(method_text)}.
+      </p>
+      <div style="padding:16px 18px;border-radius:16px;background-color:#FFF2E7;border:1px solid #F2A65A;margin:0 0 18px;">
+        <div style="font-size:11px;font-weight:700;letter-spacing:0.08em;text-transform:uppercase;color:#B45F14;margin-bottom:6px;">
+          Password Changed ({role_name})
+        </div>
+        <div style="font-size:13px;line-height:1.6;color:#173A68;">
+          <strong>Completed at (Asia/Kolkata):</strong> {safe_time}<br />
+          <strong>Session Action:</strong> {html.escape(session_note)}
+        </div>
+      </div>
+      <p style="margin:0;font-size:13px;line-height:1.6;color:#5B6B84;">
+        If you did not make this change, initiate password recovery immediately and verify your registered email settings.
+      </p>
+    """
+    html_doc = _build_email_shell(
+        title="ClarifyAI Password Changed",
+        subtitle="Mandatory security notification for your account.",
+        body_html=body_html,
+    )
+    text_body = (
+        f"Hello {username},\n\n"
+        f"Your ClarifyAI {role_name} account password was changed {method_text} on {formatted_ist_time}.\n"
+        f"{session_note}\n\n"
+        "If this was not you, recover your account immediately."
+    )
+    _send_html_email(
+        to_email,
+        "ClarifyAI Security Alert — Your Password Was Changed",
+        html_doc,
+        text_body,
+    )
+
+
+def send_developer_started_project_email(
+    to_email: str,
+    client_username: str,
+    developer_username: str,
+    project_title: str,
+) -> None:
+    """Notify the client when the assigned developer officially starts Active project work."""
+    safe_client = html.escape(client_username)
+    safe_dev = html.escape(developer_username)
+    safe_title = html.escape(project_title)
+    body_html = f"""
+      <p style="margin:0 0 14px;font-size:15px;line-height:1.65;color:#173A68;">
+        Hello <strong>{safe_client}</strong>,
+      </p>
+      <p style="margin:0 0 18px;font-size:15px;line-height:1.65;color:#5B6B84;">
+        Great news — <strong style="color:#173A68;">{safe_dev}</strong> has officially marked
+        <strong style="color:#173A68;">{safe_title}</strong> as <strong style="color:#173A68;">Active</strong>
+        and started working on your project.
+      </p>
+      <div style="padding:18px 20px;border-radius:16px;background-color:#EDF3FC;border:1px solid #D3E2F7;margin:0 0 20px;">
+        <div style="font-size:12px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:#B45F14;margin-bottom:6px;">
+          Project Status: Active (In Progress)
+        </div>
+        <div style="font-size:14px;line-height:1.6;color:#173A68;">
+          You can follow progress updates, clarifications, and deliverables directly in your ClarifyAI Client Dashboard.
+        </div>
+      </div>
+    """
+    html_doc = _build_email_shell(
+        title="Developer Started Working on Your Project",
+        subtitle=f"{safe_dev} began active work on {safe_title}.",
+        body_html=body_html,
+    )
+    text_body = (
+        f"Hello {client_username},\n\n"
+        f"{developer_username} has officially started working on your project '{project_title}' (Status: Active).\n"
+        "Open your ClarifyAI Client Dashboard to track milestones, clarifications, and messages."
+    )
+    _send_html_email(
+        to_email,
+        f"ClarifyAI Update — {developer_username} Started Working on {project_title}",
+        html_doc,
+        text_body,
+    )
+
+
+def send_developer_completed_project_email(
+    to_email: str,
+    client_username: str,
+    developer_username: str,
+    project_title: str,
+    deployment_url: str,
+    completion_summary: str,
+) -> None:
+    """Notify the client when the assigned developer completes the project with a live deployment link."""
+    safe_client = html.escape(client_username)
+    safe_dev = html.escape(developer_username)
+    safe_title = html.escape(project_title)
+    safe_url = html.escape(deployment_url, quote=True)
+    safe_url_text = html.escape(deployment_url)
+    safe_summary = html.escape(completion_summary)
+    body_html = f"""
+      <p style="margin:0 0 14px;font-size:15px;line-height:1.65;color:#173A68;">
+        Hello <strong>{safe_client}</strong>,
+      </p>
+      <p style="margin:0 0 18px;font-size:15px;line-height:1.65;color:#5B6B84;">
+        <strong style="color:#173A68;">{safe_dev}</strong> has finalized and marked your project
+        <strong style="color:#173A68;">{safe_title}</strong> as <strong style="color:#166534;">Completed</strong>.
+      </p>
+      <div style="padding:18px 20px;border-radius:16px;background-color:#F0FDF4;border:1px solid #BBF7D0;margin:0 0 18px;">
+        <div style="font-size:12px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:#166534;margin-bottom:6px;">
+          Project Completion Summary
+        </div>
+        <div style="font-size:14px;line-height:1.6;color:#173A68;">
+          {safe_summary}
+        </div>
+      </div>
+      <div style="text-align:center;margin:22px 0;">
+        <a href="{safe_url}"
+           target="_blank"
+           rel="noopener noreferrer"
+           style="display:inline-block;padding:13px 28px;border-radius:999px;background-color:#173A68;color:#FFFFFF;text-decoration:none;font-weight:700;font-size:14px;">
+          Open Live Deployment
+        </a>
+      </div>
+      <p style="margin:0 0 10px;font-size:13px;line-height:1.6;color:#5B6B84;word-break:break-all;">
+        Live Deployment URL: <a href="{safe_url}" style="color:#173A68;font-weight:600;">{safe_url_text}</a>
+      </p>
+    """
+    html_doc = _build_email_shell(
+        title="Your Project Is Completed & Live",
+        subtitle=f"{safe_title} is ready for your review.",
+        body_html=body_html,
+    )
+    text_body = (
+        f"Hello {client_username},\n\n"
+        f"{developer_username} has completed '{project_title}'.\n\n"
+        f"Completion Summary:\n{completion_summary}\n\n"
+        f"Live Deployment URL: {deployment_url}\n\n"
+        "The deployment link is also saved inside Project Details in your ClarifyAI Client Dashboard."
+    )
+    _send_html_email(
+        to_email,
+        f"ClarifyAI — Project Completed: {project_title}",
+        html_doc,
+        text_body,
+    )
+
+
+def send_developer_cancelled_project_email(
+    to_email: str,
+    client_username: str,
+    developer_username: str,
+    project_title: str,
+    cancellation_reason: str,
+) -> None:
+    """Notify the client with the explicit cancellation reason when a developer cancels an assigned project."""
+    safe_client = html.escape(client_username)
+    safe_dev = html.escape(developer_username)
+    safe_title = html.escape(project_title)
+    safe_reason = html.escape(cancellation_reason)
+    body_html = f"""
+      <p style="margin:0 0 14px;font-size:15px;line-height:1.65;color:#173A68;">
+        Hello <strong>{safe_client}</strong>,
+      </p>
+      <p style="margin:0 0 18px;font-size:15px;line-height:1.65;color:#5B6B84;">
+        <strong style="color:#173A68;">{safe_dev}</strong> has cancelled the assigned project
+        <strong style="color:#173A68;">{safe_title}</strong>.
+      </p>
+      <div style="padding:18px 20px;border-radius:16px;background-color:#FFF5F5;border:1px solid #FECACA;margin:0 0 20px;">
+        <div style="font-size:12px;font-weight:700;letter-spacing:0.06em;text-transform:uppercase;color:#B42318;margin-bottom:6px;">
+          Cancellation Reason
+        </div>
+        <div style="font-size:14px;line-height:1.6;color:#173A68;">
+          {safe_reason}
+        </div>
+      </div>
+      <p style="margin:0;font-size:13px;line-height:1.6;color:#5B6B84;">
+        You can review the project status history and cancellation details in your ClarifyAI Client Dashboard.
+      </p>
+    """
+    html_doc = _build_email_shell(
+        title="Project Status Update: Cancelled",
+        subtitle=f"{safe_title} was cancelled by {safe_dev}.",
+        body_html=body_html,
+    )
+    text_body = (
+        f"Hello {client_username},\n\n"
+        f"{developer_username} cancelled the project '{project_title}'.\n\n"
+        f"Reason provided:\n{cancellation_reason}\n\n"
+        "You can review this update in your ClarifyAI Client Dashboard."
+    )
+    _send_html_email(
+        to_email,
+        f"ClarifyAI Update — Project Cancelled: {project_title}",
+        html_doc,
+        text_body,
+    )

@@ -16,7 +16,6 @@ import {
   Inbox,
   LayoutDashboard,
   Loader2,
-  Lock,
   LogOut,
   Mail,
   Menu,
@@ -56,6 +55,26 @@ const InvitationsPanel = lazy(() =>
 const ProjectsPanel = lazy(() =>
   import('../components/dashboard/ProjectsPanel').then((m) => ({ default: m.ProjectsPanel })),
 )
+const EmailServicesPanel = lazy(() =>
+  import('../components/dashboard/EmailServicesPanel').then((m) => ({
+    default: m.EmailServicesPanel,
+  })),
+)
+const ChangePasswordPanel = lazy(() =>
+  import('../components/dashboard/ChangePasswordPanel').then((m) => ({
+    default: m.ChangePasswordPanel,
+  })),
+)
+const AccountPreferencesPanel = lazy(() =>
+  import('../components/dashboard/AccountPreferencesPanel').then((m) => ({
+    default: m.AccountPreferencesPanel,
+  })),
+)
+const ClientProfilePanel = lazy(() =>
+  import('../components/dashboard/ClientProfilePanel').then((m) => ({
+    default: m.ClientProfilePanel,
+  })),
+)
 const BriefsSection = lazy(() =>
   import('../components/dashboard/WorkspacePanel').then((m) => ({ default: m.BriefsSection })),
 )
@@ -75,9 +94,10 @@ const SharedWorkspaceModal = lazy(() =>
 
 function PanelSuspenseFallback() {
   return (
-    <div className="dash-loading-card" role="status" aria-live="polite">
-      <Loader2 size={20} className="spin-icon" aria-hidden="true" />
-      <span>Loading module...</span>
+    <div className="clarify-skeleton-list" role="status" aria-live="polite" aria-label="Loading module">
+      <div className="clarify-skeleton-row" />
+      <div className="clarify-skeleton-row" />
+      <div className="clarify-skeleton-row" />
     </div>
   )
 }
@@ -125,7 +145,7 @@ function formatDateTime(isoString) {
 export function DashboardPage({ expectedRole }) {
   const shouldReduceMotion = useReducedMotion()
   const navigate = useNavigate()
-  const { accessToken, user, clearSession, logout } = useAuth()
+  const { accessToken, user, updateUser, clearSession, logout } = useAuth()
   const { bursts, triggerBurst } = useSparkleBursts()
 
   const [activeTab, setActiveTab] = useState('overview')
@@ -287,7 +307,12 @@ export function DashboardPage({ expectedRole }) {
     })
   }
 
-  const profile = dashboardData?.profile || user || {}
+  const baseProfile = dashboardData?.profile || user || {}
+  const profile = {
+    ...baseProfile,
+    ...(user?.username ? { username: user.username } : {}),
+    ...(user?.email ? { email: user.email } : {}),
+  }
   const role = dashboardData?.role || expectedRole || profile.role || 'client'
   const isDeveloper = role === 'developer'
   const roleDisplay = isDeveloper ? 'DEVELOPER' : 'CLIENT'
@@ -299,21 +324,33 @@ export function DashboardPage({ expectedRole }) {
   const statCards = isDeveloper
     ? [
         {
-          label: 'Accepted Projects',
-          value: overview.accepted_projects ?? 0,
-          Icon: FolderKanban,
-          tone: 'navy',
+          label: 'Active Projects',
+          value: overview.active_projects ?? 0,
+          Icon: Activity,
+          tone: 'orange',
         },
         {
           label: 'Completed Projects',
           value: overview.completed_projects ?? 0,
           Icon: CheckCircle2,
-          tone: 'orange',
+          tone: 'navy',
         },
         {
           label: 'Pending Projects',
           value: overview.pending_projects ?? 0,
           Icon: Clock3,
+          tone: 'orange',
+        },
+        {
+          label: 'Cancelled Projects',
+          value: overview.cancelled_projects ?? 0,
+          Icon: XCircle,
+          tone: 'navy',
+        },
+        {
+          label: 'Accepted Projects',
+          value: overview.accepted_projects ?? 0,
+          Icon: FolderKanban,
           tone: 'navy',
         },
         {
@@ -469,7 +506,7 @@ export function DashboardPage({ expectedRole }) {
               <span className="dash-role-pill">{roleDisplay} DASHBOARD</span>
             </div>
             <h1 className="dash-welcome-title">
-              {dashboardData?.welcome_message || `Welcome back, ${username}!`}
+              {`Welcome back, ${username}!`}
             </h1>
             <p className="dash-welcome-subtitle">
               Signed in as <strong>{email}</strong>
@@ -552,16 +589,31 @@ export function DashboardPage({ expectedRole }) {
         </motion.div>
 
         {errorMsg && (
-          <div className="auth-alert auth-alert--error" role="alert">
-            <AlertCircle size={18} className="auth-alert__icon" aria-hidden="true" />
-            <span>{errorMsg}</span>
+          <div className="auth-alert auth-alert--error clarify-retry-row" role="alert">
+            <div className="clarify-retry-row__msg">
+              <AlertCircle size={18} className="auth-alert__icon" aria-hidden="true" />
+              <span>{errorMsg}</span>
+            </div>
+            <button
+              type="button"
+              className="btn-bubble btn-bubble--outline dev-card-btn"
+              onClick={() => {
+                setErrorMsg('')
+                setLoading(true)
+                fetchDashboard()
+              }}
+              disabled={loading}
+            >
+              Retry
+            </button>
           </div>
         )}
 
         {loading ? (
-          <div className="dash-loading-card" role="status" aria-live="polite">
-            <Loader2 size={24} className="spin-icon" aria-hidden="true" />
-            <span>Loading your {roleDisplay.toLowerCase()} workspace...</span>
+          <div className="clarify-skeleton-list" role="status" aria-live="polite" aria-label={`Loading your ${roleDisplay.toLowerCase()} workspace`}>
+            <div className="clarify-skeleton-row" />
+            <div className="clarify-skeleton-row" />
+            <div className="clarify-skeleton-row" />
           </div>
         ) : (
           <div className="dash-sections">
@@ -630,10 +682,16 @@ export function DashboardPage({ expectedRole }) {
                             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                               <span
                                 className={`proj-status-pill proj-status-pill--${(
-                                  rp.status || 'active'
+                                  rp.status === 'ACTIVE' && isDeveloper && !rp.developer_started_at
+                                    ? 'pending'
+                                    : rp.status || 'active'
                                 ).toLowerCase()}`}
                               >
-                                {rp.status}
+                                {rp.status === 'ACTIVE' && isDeveloper
+                                  ? rp.developer_started_at
+                                    ? 'ACTIVE'
+                                    : 'PENDING START'
+                                  : rp.status}
                               </span>
                               <button
                                 type="button"
@@ -856,7 +914,27 @@ export function DashboardPage({ expectedRole }) {
               )}
 
               {activeTab === 'my-developer-profile' && isDeveloper && (
-                <DeveloperProfileEditor accessToken={accessToken} username={username} />
+                <DeveloperProfileEditor
+                  accessToken={accessToken}
+                  username={username}
+                  onUsernameUpdated={(updatedUser) => {
+                    updateUser(updatedUser)
+                    fetchDashboard()
+                  }}
+                />
+              )}
+
+              {activeTab === 'my-profile' && !isDeveloper && (
+                <ClientProfilePanel
+                  accessToken={accessToken}
+                  profileFallback={profile}
+                  verifiedAt={dashboardData?.security?.verified_at}
+                  onProfileUpdated={(updatedUser) => {
+                    updateUser(updatedUser)
+                    fetchDashboard()
+                  }}
+                  onOpenSettings={() => setActiveTab('settings')}
+                />
               )}
 
               {activeTab === 'ai-analysis' && isDeveloper && (
@@ -867,146 +945,92 @@ export function DashboardPage({ expectedRole }) {
               )}
             </Suspense>
 
-            {activeTab === 'my-profile' && !isDeveloper && (
-              <motion.section
-                className="dash-panel"
-                initial={shouldReduceMotion ? { opacity: 0 } : { opacity: 0, y: 12 }}
-                animate={shouldReduceMotion ? { opacity: 1 } : { opacity: 1, y: 0 }}
-                transition={{ duration: 0.35 }}
-                aria-labelledby="client-profile-heading"
-              >
-                <div className="dash-panel__head">
-                  <div>
-                    <h2 id="client-profile-heading" className="dash-panel__title">
-                      My Profile
-                    </h2>
-                    <p className="dash-panel__subtitle">
-                      Account details verified by Supabase Row Level Security. Account role cannot be edited.
-                    </p>
-                  </div>
-                  <span className="dash-role-pill">{roleDisplay}</span>
-                </div>
-
-                <dl className="dash-profile-list">
-                  <div className="dash-profile-row">
-                    <dt>Username</dt>
-                    <dd>{username}</dd>
-                  </div>
-                  <div className="dash-profile-row">
-                    <dt>Account Email</dt>
-                    <dd>{email}</dd>
-                  </div>
-                  <div className="dash-profile-row">
-                    <dt>Assigned Role (Read-Only)</dt>
-                    <dd>{roleDisplay}</dd>
-                  </div>
-                  <div className="dash-profile-row">
-                    <dt>Account Created (IST)</dt>
-                    <dd>{formatDateTime(profile.created_at)}</dd>
-                  </div>
-                  <div className="dash-profile-row">
-                    <dt>OTP Verified At (IST)</dt>
-                    <dd>{formatDateTime(dashboardData?.security?.verified_at)}</dd>
-                  </div>
-                  <div className="dash-profile-row">
-                    <dt>Profile Editing &amp; Preferences</dt>
-                    <dd>
-                      <span className="dash-planned-pill">Planned</span>
-                    </dd>
-                  </div>
-                </dl>
-              </motion.section>
-            )}
-
             {activeTab === 'settings' && (
-              <motion.section
-                className="dash-panel"
-                initial={shouldReduceMotion ? { opacity: 0 } : { opacity: 0, y: 12 }}
-                animate={shouldReduceMotion ? { opacity: 1 } : { opacity: 1, y: 0 }}
-                transition={{ duration: 0.35 }}
-                aria-labelledby="settings-heading"
-              >
-                <div className="dash-panel__head">
-                  <div>
-                    <h2 id="settings-heading" className="dash-panel__title">
-                      Settings &amp; Account Security
-                    </h2>
-                    <p className="dash-panel__subtitle">
-                      Manage your verified session or review upcoming security and preference controls.
-                    </p>
-                  </div>
-                </div>
+              <>
+                <Suspense fallback={<PanelSuspenseFallback />}>
+                  <EmailServicesPanel
+                    accessToken={accessToken}
+                    role={role}
+                    fallbackEmail={email}
+                    onPrimaryEmailUpdated={(updatedUser) => {
+                      updateUser(updatedUser)
+                      fetchDashboard()
+                    }}
+                    onNotificationsChanged={() => fetchNotifications()}
+                  />
 
-                <div className="dash-settings-list">
-                  <div className="dash-settings-item">
-                    <div className="dash-settings-item__info">
-                      <span className="dash-settings-item__icon" aria-hidden="true">
-                        <Mail size={18} />
-                      </span>
-                      <div>
-                        <div className="dash-settings-item__title">Verified Account</div>
-                        <div className="dash-settings-item__desc">
-                          {username} ({email}) — {roleDisplay}
-                        </div>
-                      </div>
-                    </div>
-                    <span className="dash-role-pill dash-role-pill--sm">Verified</span>
-                  </div>
+                  <ChangePasswordPanel
+                    accessToken={accessToken}
+                    role={role}
+                    primaryEmail={email}
+                    onNotificationsChanged={() => fetchNotifications()}
+                  />
 
-                  <div className="dash-settings-item">
-                    <div className="dash-settings-item__info">
-                      <span className="dash-settings-item__icon" aria-hidden="true">
-                        <Lock size={18} />
-                      </span>
-                      <div>
-                        <div className="dash-settings-item__title">Change Password</div>
-                        <div className="dash-settings-item__desc">
-                          In-dashboard password change (requiring current password and ending other sessions) is planned for an upcoming phase. You can still use Forgot Password on the Login page.
-                        </div>
-                      </div>
+                  <AccountPreferencesPanel
+                    accessToken={accessToken}
+                    role={role}
+                  />
+                </Suspense>
+
+                <motion.section
+                  className="dash-panel"
+                  initial={shouldReduceMotion ? { opacity: 0 } : { opacity: 0, y: 12 }}
+                  animate={shouldReduceMotion ? { opacity: 1 } : { opacity: 1, y: 0 }}
+                  transition={{ duration: 0.35 }}
+                  aria-labelledby="settings-heading"
+                >
+                  <div className="dash-panel__head">
+                    <div>
+                      <h2 id="settings-heading" className="dash-panel__title">
+                        Verified Account &amp; Active Session
+                      </h2>
+                      <p className="dash-panel__subtitle">
+                        Sign out safely or confirm the account details attached to your verified session.
+                      </p>
                     </div>
-                    <span className="dash-planned-pill">Planned</span>
                   </div>
 
-                  <div className="dash-settings-item">
-                    <div className="dash-settings-item__info">
-                      <span className="dash-settings-item__icon" aria-hidden="true">
-                        <Bell size={18} />
-                      </span>
-                      <div>
-                        <div className="dash-settings-item__title">Notification &amp; Privacy Preferences</div>
-                        <div className="dash-settings-item__desc">
-                          Email notification toggles and visibility preferences will become available in upcoming phases.
+                  <div className="dash-settings-list">
+                    <div className="dash-settings-item">
+                      <div className="dash-settings-item__info">
+                        <span className="dash-settings-item__icon" aria-hidden="true">
+                          <Mail size={18} />
+                        </span>
+                        <div>
+                          <div className="dash-settings-item__title">Verified Account</div>
+                          <div className="dash-settings-item__desc">
+                            {username} ({email}) — {roleDisplay}
+                          </div>
                         </div>
                       </div>
+                      <span className="dash-role-pill dash-role-pill--sm">Verified</span>
                     </div>
-                    <span className="dash-planned-pill">Planned</span>
-                  </div>
 
-                  <div className="dash-settings-item">
-                    <div className="dash-settings-item__info">
-                      <span className="dash-settings-item__icon" aria-hidden="true">
-                        <CalendarClock size={18} />
-                      </span>
-                      <div>
-                        <div className="dash-settings-item__title">Sign Out of Verified Session</div>
-                        <div className="dash-settings-item__desc">
-                          Removes your current session from verified_sessions and returns you to Login.
+                    <div className="dash-settings-item">
+                      <div className="dash-settings-item__info">
+                        <span className="dash-settings-item__icon" aria-hidden="true">
+                          <CalendarClock size={18} />
+                        </span>
+                        <div>
+                          <div className="dash-settings-item__title">Sign Out of Verified Session</div>
+                          <div className="dash-settings-item__desc">
+                            Removes your current session from verified_sessions and returns you to Login.
+                          </div>
                         </div>
                       </div>
+                      <button
+                        type="button"
+                        className="btn-bubble btn-bubble--outline"
+                        onClick={handleLogout}
+                        disabled={loggingOut}
+                      >
+                        <LogOut size={16} aria-hidden="true" />
+                        <span>{loggingOut ? 'Logging out...' : 'Logout'}</span>
+                      </button>
                     </div>
-                    <button
-                      type="button"
-                      className="btn-bubble btn-bubble--outline"
-                      onClick={handleLogout}
-                      disabled={loggingOut}
-                    >
-                      <LogOut size={16} aria-hidden="true" />
-                      <span>{loggingOut ? 'Logging out...' : 'Logout'}</span>
-                    </button>
                   </div>
-                </div>
-              </motion.section>
+                </motion.section>
+              </>
             )}
 
             {plannedDetail && (

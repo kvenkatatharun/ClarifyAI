@@ -1,21 +1,26 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { motion, useReducedMotion } from 'framer-motion'
 import {
   AlertCircle,
+  Briefcase,
   Calendar,
   CheckCircle2,
   Clock3,
   Edit3,
+  ExternalLink,
   FolderKanban,
   FolderPlus,
+  Globe,
   History,
   Info,
   Loader2,
+  PlayCircle,
   Plus,
   Search,
   Send,
   ShieldCheck,
   Sparkles,
+  UserCheck,
   Users,
   X,
   XCircle,
@@ -23,6 +28,7 @@ import {
 import { SparkleEffect } from '../SparkleEffect'
 import { ApiError, authApi } from '../../services/api'
 import { useSparkleBursts } from '../../shared/useSparkleBursts'
+import { ClientProfileInfoBlock } from './ClientProfileInfoBlock'
 import './ProjectsPanels.css'
 
 const PROJECT_CATEGORIES = [
@@ -145,9 +151,12 @@ export function ProjectsPanel({
   // Create form state
   const [form, setForm] = useState(emptyProjectForm)
   const [initialDocFile, setInitialDocFile] = useState(null)
+  const [docUploadProgress, setDocUploadProgress] = useState(null)
   const [submittingMode, setSubmittingMode] = useState('')
   const [formError, setFormError] = useState('')
   const [formSuccess, setFormSuccess] = useState('')
+  const initDocInputRef = useRef(null)
+  const createLockRef = useRef(false)
 
   // List state
   const [projects, setProjects] = useState([])
@@ -168,6 +177,22 @@ export function ProjectsPanel({
   const [actionBusy, setActionBusy] = useState('')
   const [confirmCancel, setConfirmCancel] = useState(false)
   const [completionNote, setCompletionNote] = useState('')
+
+  // Developer Lifecycle Modals (Completed URL+Summary & Cancelled Reason Confirmation)
+  const [completeTarget, setCompleteTarget] = useState(null)
+  const [deployUrlInput, setDeployUrlInput] = useState('')
+  const [completeSummaryInput, setCompleteSummaryInput] = useState('')
+  const [completeModalError, setCompleteModalError] = useState('')
+
+  const [cancelTarget, setCancelTarget] = useState(null)
+  const [cancelReasonInput, setCancelReasonInput] = useState('')
+  const [cancelModalError, setCancelModalError] = useState('')
+  const lifecycleLockRef = useRef(false)
+
+  // Client Assigned Developer Profile Modal
+  const [assignedDevProfile, setAssignedDevProfile] = useState(null)
+  const [loadingAssignedDev, setLoadingAssignedDev] = useState(false)
+  const [assignedDevError, setAssignedDevError] = useState('')
 
   const loadProjects = useCallback(
     (params = {}) => {
@@ -206,7 +231,8 @@ export function ProjectsPanel({
   }, [mode, q, statusFilter, categoryFilter, sortBy, loadProjects])
 
   const handleCreateSubmit = async (targetStatus, event) => {
-    if (submittingMode) return
+    if (submittingMode || createLockRef.current) return
+    createLockRef.current = true
     if (targetStatus === 'ACTIVE' && event) {
       triggerBurst(event)
     }
@@ -223,20 +249,25 @@ export function ProjectsPanel({
       let docNote = ''
       if (createdId && initialDocFile) {
         try {
+          setDocUploadProgress(0)
           await authApi.uploadProjectDocument(
             accessToken,
             createdId,
             initialDocFile,
             'REQUIREMENT_DOC',
             'Initial supporting document uploaded with project',
+            (pct) => setDocUploadProgress(pct),
           )
           docNote = ' Supporting document uploaded privately.'
         } catch (docErr) {
           docNote = ` (Project saved, but document upload failed: ${docErr?.message || 'error'})`
+        } finally {
+          setDocUploadProgress(null)
         }
       }
       setForm(emptyProjectForm())
       setInitialDocFile(null)
+      if (initDocInputRef.current) initDocInputRef.current.value = ''
       setFormSuccess(
         `${res.message || (targetStatus === 'DRAFT' ? 'Project draft saved privately.' : 'Project created as ACTIVE.')}${docNote}`,
       )
@@ -244,7 +275,9 @@ export function ProjectsPanel({
     } catch (err) {
       setFormError(err?.message || 'Unable to save project.')
     } finally {
+      createLockRef.current = false
       setSubmittingMode('')
+      setDocUploadProgress(null)
     }
   }
 
@@ -253,6 +286,8 @@ export function ProjectsPanel({
     setEditingProj(false)
     setConfirmCancel(false)
     setCompletionNote('')
+    setAssignedDevError('')
+    setAssignedDevProfile(null)
     setListError('')
     setListNotice('')
     setEditForm({
@@ -270,9 +305,145 @@ export function ProjectsPanel({
   }
 
   const syncUpdatedProject = (updated) => {
-    setSelectedProj(updated)
+    setSelectedProj((prev) => (prev && prev.id === updated.id ? updated : prev))
     setProjects((prev) => prev.map((p) => (p.id === updated.id ? updated : p)))
     onProjectsChanged?.()
+  }
+
+  const handleDeveloperStartActive = async (proj) => {
+    if (!proj || actionBusy || lifecycleLockRef.current) return
+    if (proj.status !== 'ACTIVE' || proj.is_developer_started) return
+    lifecycleLockRef.current = true
+    setActionBusy(`dev_active:${proj.id}`)
+    setListError('')
+    setListNotice('')
+    try {
+      const res = await authApi.developerUpdateProjectStatus(accessToken, proj.id, {
+        action: 'ACTIVE',
+      })
+      syncUpdatedProject(res.project)
+      const notice = res.warning
+        ? `${res.message} (${res.warning})`
+        : res.message || 'Project marked Active. Client notified via email.'
+      setListNotice(notice)
+    } catch (err) {
+      setListError(err?.message || 'Unable to mark project Active.')
+    } finally {
+      lifecycleLockRef.current = false
+      setActionBusy('')
+    }
+  }
+
+  const openDeveloperCompleteModal = (proj) => {
+    setCompleteTarget(proj)
+    setDeployUrlInput(proj.deployment_url || '')
+    setCompleteSummaryInput(proj.developer_completion_summary || '')
+    setCompleteModalError('')
+  }
+
+  const handleDeveloperCompleteSubmit = async (e) => {
+    e.preventDefault()
+    if (!completeTarget || actionBusy || lifecycleLockRef.current) return
+    const trimmedUrl = deployUrlInput.trim()
+    const trimmedSummary = completeSummaryInput.trim()
+    if (!trimmedUrl) {
+      setCompleteModalError('Please enter the live deployment URL before completing the project.')
+      return
+    }
+    try {
+      const parsed = new URL(trimmedUrl)
+      if (!['http:', 'https:'].includes(parsed.protocol)) {
+        setCompleteModalError('Deployment URL must start with http:// or https://.')
+        return
+      }
+    } catch {
+      setCompleteModalError('Please enter a valid live deployment URL (e.g. https://your-app.vercel.app).')
+      return
+    }
+    if (trimmedSummary.length < 10) {
+      setCompleteModalError('Please enter a completion summary (at least 10 characters).')
+      return
+    }
+
+    lifecycleLockRef.current = true
+    setActionBusy(`dev_complete:${completeTarget.id}`)
+    setCompleteModalError('')
+    setListError('')
+    setListNotice('')
+    try {
+      const res = await authApi.developerUpdateProjectStatus(accessToken, completeTarget.id, {
+        action: 'COMPLETED',
+        deployment_url: trimmedUrl,
+        completion_summary: trimmedSummary,
+      })
+      syncUpdatedProject(res.project)
+      setCompleteTarget(null)
+      setDeployUrlInput('')
+      setCompleteSummaryInput('')
+      const notice = res.warning
+        ? `${res.message} (${res.warning})`
+        : res.message || 'Project marked Completed and client notified.'
+      setListNotice(notice)
+    } catch (err) {
+      setCompleteModalError(err?.message || 'Unable to complete project.')
+    } finally {
+      lifecycleLockRef.current = false
+      setActionBusy('')
+    }
+  }
+
+  const openDeveloperCancelModal = (proj) => {
+    setCancelTarget(proj)
+    setCancelReasonInput('')
+    setCancelModalError('')
+  }
+
+  const handleDeveloperCancelSubmit = async (e) => {
+    e.preventDefault()
+    if (!cancelTarget || actionBusy || lifecycleLockRef.current) return
+    const trimmedReason = cancelReasonInput.trim()
+    if (trimmedReason.length < 10) {
+      setCancelModalError('Please explain the cancellation reason (at least 10 characters).')
+      return
+    }
+    lifecycleLockRef.current = true
+    setActionBusy(`dev_cancel:${cancelTarget.id}`)
+    setCancelModalError('')
+    setListError('')
+    setListNotice('')
+    try {
+      const res = await authApi.developerUpdateProjectStatus(accessToken, cancelTarget.id, {
+        action: 'CANCELLED',
+        cancellation_reason: trimmedReason,
+      })
+      syncUpdatedProject(res.project)
+      setCancelTarget(null)
+      setCancelReasonInput('')
+      const notice = res.warning
+        ? `${res.message} (${res.warning})`
+        : res.message || 'Project marked Cancelled and client notified.'
+      setListNotice(notice)
+    } catch (err) {
+      setCancelModalError(err?.message || 'Unable to cancel project.')
+    } finally {
+      lifecycleLockRef.current = false
+      setActionBusy('')
+    }
+  }
+
+  const handleViewAssignedDeveloper = async (projectId) => {
+    if (loadingAssignedDev) return
+    setLoadingAssignedDev(true)
+    setAssignedDevError('')
+    setAssignedDevProfile(null)
+    try {
+      const res = await authApi.getProjectAssignedDeveloper(accessToken, projectId)
+      setAssignedDevProfile(res.developer || null)
+    } catch (err) {
+      setAssignedDevError(err?.message || 'Unable to load assigned developer profile.')
+    } finally {
+      setLoadingAssignedDev(false)
+    }
   }
 
   const handleSaveEdit = async (e) => {
@@ -540,6 +711,7 @@ export function ProjectsPanel({
               max 10 MB)
             </label>
             <input
+              ref={initDocInputRef}
               id="proj-init-doc"
               type="file"
               className="dev-input"
@@ -547,6 +719,20 @@ export function ProjectsPanel({
               onChange={(e) => setInitialDocFile(e.target.files?.[0] || null)}
               disabled={Boolean(submittingMode)}
             />
+            {docUploadProgress !== null && (
+              <div className="ws-upload-progress" role="status" aria-live="polite">
+                <div className="ws-upload-progress__meta">
+                  <span>Uploading supporting document...</span>
+                  <strong>{docUploadProgress}%</strong>
+                </div>
+                <div className="ws-upload-progress__track">
+                  <div
+                    className="ws-upload-progress__bar"
+                    style={{ width: `${docUploadProgress}%` }}
+                  />
+                </div>
+              </div>
+            )}
           </div>
 
           <div className="proj-form-actions">
@@ -672,9 +858,26 @@ export function ProjectsPanel({
       </div>
 
       {listError && (
-        <div className="auth-alert auth-alert--error" role="alert">
-          <AlertCircle size={18} className="auth-alert__icon" aria-hidden="true" />
-          <span>{listError}</span>
+        <div className="auth-alert auth-alert--error clarify-retry-row" role="alert">
+          <div className="clarify-retry-row__msg">
+            <AlertCircle size={18} className="auth-alert__icon" aria-hidden="true" />
+            <span>{listError}</span>
+          </div>
+          <button
+            type="button"
+            className="btn-bubble btn-bubble--outline dev-card-btn"
+            onClick={() =>
+              loadProjects({
+                q,
+                status: statusFilter,
+                category: categoryFilter,
+                sort: sortBy,
+              })
+            }
+            disabled={loading}
+          >
+            Retry
+          </button>
         </div>
       )}
 
@@ -695,9 +898,10 @@ export function ProjectsPanel({
           </p>
         </div>
       ) : loading ? (
-        <div className="dash-loading-card" role="status" aria-live="polite">
-          <Loader2 size={22} className="spin-icon" aria-hidden="true" />
-          <span>Loading your projects from ClarifyAI...</span>
+        <div className="clarify-skeleton-list" role="status" aria-label="Loading your projects">
+          <div className="clarify-skeleton-row" />
+          <div className="clarify-skeleton-row" />
+          <div className="clarify-skeleton-row" />
         </div>
       ) : projects.length === 0 ? (
         <div className="dash-empty-box">
@@ -723,10 +927,38 @@ export function ProjectsPanel({
                   <h3 className="proj-card__title">{proj.title}</h3>
                   <span className="proj-card__category">{proj.category || 'General'}</span>
                 </div>
-                <StatusPill status={proj.status} />
+                {!isClient && proj.status === 'ACTIVE' ? (
+                  <span
+                    className={`proj-status-pill ${
+                      proj.is_developer_started
+                        ? 'proj-status-pill--active'
+                        : 'proj-status-pill--pending'
+                    }`}
+                  >
+                    {proj.is_developer_started ? 'ACTIVE (STARTED)' : 'PENDING START'}
+                  </span>
+                ) : (
+                  <StatusPill status={proj.status} />
+                )}
               </div>
 
               <p className="proj-card__desc">{proj.description}</p>
+
+              {proj.status === 'COMPLETED' && proj.deployment_url && (
+                <div className="proj-lifecycle-callout proj-lifecycle-callout--success">
+                  <ExternalLink size={14} aria-hidden="true" />
+                  <a href={proj.deployment_url} target="_blank" rel="noopener noreferrer">
+                    Live Deployment Link
+                  </a>
+                </div>
+              )}
+
+              {proj.status === 'CANCELLED' && proj.cancellation_reason && (
+                <div className="proj-lifecycle-callout proj-lifecycle-callout--danger">
+                  <XCircle size={14} aria-hidden="true" />
+                  <span>Reason: {proj.cancellation_reason}</span>
+                </div>
+              )}
 
               {proj.completion_requested && proj.status === 'ACTIVE' && (
                 <div className="proj-completion-flag">
@@ -795,6 +1027,59 @@ export function ProjectsPanel({
                   </button>
                 )}
               </div>
+
+              {!isClient && (
+                <div className="proj-dev-lifecycle-bar" aria-label="Project lifecycle status actions">
+                  <span className="proj-dev-lifecycle-bar__label">Lifecycle Status:</span>
+                  <div className="proj-dev-lifecycle-bar__btns">
+                    <button
+                      type="button"
+                      className={`proj-life-btn proj-life-btn--active ${
+                        proj.is_developer_started && proj.status === 'ACTIVE' ? 'is-current' : ''
+                      }`}
+                      disabled={
+                        proj.status !== 'ACTIVE' ||
+                        Boolean(proj.is_developer_started) ||
+                        Boolean(actionBusy)
+                      }
+                      onClick={() => handleDeveloperStartActive(proj)}
+                    >
+                      <PlayCircle size={14} aria-hidden="true" />
+                      <span>
+                        {actionBusy === `dev_active:${proj.id}`
+                          ? 'Starting...'
+                          : proj.is_developer_started && proj.status === 'ACTIVE'
+                            ? 'Active (Started)'
+                            : 'Active'}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      className={`proj-life-btn proj-life-btn--completed ${
+                        proj.status === 'COMPLETED' ? 'is-current' : ''
+                      }`}
+                      disabled={proj.status !== 'ACTIVE' || Boolean(actionBusy)}
+                      onClick={() => openDeveloperCompleteModal(proj)}
+                    >
+                      <CheckCircle2 size={14} aria-hidden="true" />
+                      <span>{proj.status === 'COMPLETED' ? 'Completed' : 'Completed'}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      className={`proj-life-btn proj-life-btn--cancelled ${
+                        proj.status === 'CANCELLED' ? 'is-current' : ''
+                      }`}
+                      disabled={proj.status !== 'ACTIVE' || Boolean(actionBusy)}
+                      onClick={() => openDeveloperCancelModal(proj)}
+                    >
+                      <XCircle size={14} aria-hidden="true" />
+                      <span>Cancelled</span>
+                    </button>
+                  </div>
+                </div>
+              )}
             </motion.article>
           ))}
         </div>
@@ -1042,8 +1327,75 @@ export function ProjectsPanel({
                         {'\n'}Budget: {selectedProj.optional_budget || '—'}
                         {'\n'}Target Date: {selectedProj.expected_completion_date || '—'}
                       </p>
+                      {isClient && selectedProj.assigned_developer && (
+                        <div style={{ marginTop: 10 }}>
+                          <button
+                            type="button"
+                            className="btn-bubble btn-bubble--outline dev-card-btn"
+                            onClick={() => handleViewAssignedDeveloper(selectedProj.id)}
+                            disabled={loadingAssignedDev}
+                          >
+                            <UserCheck size={14} aria-hidden="true" />
+                            <span>
+                              {loadingAssignedDev
+                                ? 'Loading Developer...'
+                                : 'View Assigned Developer Profile'}
+                            </span>
+                          </button>
+                          {assignedDevError && (
+                            <p className="dev-hint" style={{ color: '#9f2c2c', marginTop: 6 }}>
+                              {assignedDevError}
+                            </p>
+                          )}
+                        </div>
+                      )}
                     </div>
                   </div>
+
+                  {selectedProj.status === 'COMPLETED' && (selectedProj.deployment_url || selectedProj.developer_completion_summary) && (
+                    <div className="proj-lifecycle-detail proj-lifecycle-detail--success">
+                      <div className="proj-lifecycle-detail__head">
+                        <strong>Completed Project Deliverable</strong>
+                        {selectedProj.completed_at && (
+                          <span>Completed: {formatIst(selectedProj.completed_at)}</span>
+                        )}
+                      </div>
+                      {selectedProj.developer_completion_summary && (
+                        <p>{selectedProj.developer_completion_summary}</p>
+                      )}
+                      {selectedProj.deployment_url && (
+                        <a
+                          href={selectedProj.deployment_url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="btn-bubble btn-bubble--navy dev-card-btn"
+                          style={{ alignSelf: 'flex-start' }}
+                        >
+                          <ExternalLink size={14} aria-hidden="true" />
+                          <span>Open Live Deployment</span>
+                        </a>
+                      )}
+                    </div>
+                  )}
+
+                  {selectedProj.status === 'CANCELLED' && selectedProj.cancellation_reason && (
+                    <div className="proj-lifecycle-detail proj-lifecycle-detail--danger">
+                      <div className="proj-lifecycle-detail__head">
+                        <strong>Cancellation Reason</strong>
+                        {selectedProj.cancelled_at && (
+                          <span>Cancelled: {formatIst(selectedProj.cancelled_at)}</span>
+                        )}
+                      </div>
+                      <p>{selectedProj.cancellation_reason}</p>
+                    </div>
+                  )}
+
+                  {!isClient && selectedProj.client_profile && (
+                    <ClientProfileInfoBlock
+                      clientProfile={selectedProj.client_profile}
+                      heading="Client Profile Information"
+                    />
+                  )}
 
                   {selectedProj.optional_technologies?.length > 0 && (
                     <div className="dev-modal-section">
@@ -1079,6 +1431,64 @@ export function ProjectsPanel({
                       <span>Open Shared Workspace</span>
                     </button>
                   </div>
+
+                  {/* Developer Lifecycle Status Actions inside Project Details */}
+                  {!isClient && (
+                    <div className="dev-modal-section">
+                      <h4>Project Lifecycle Management</h4>
+                      <div className="proj-dev-lifecycle-bar">
+                        <div className="proj-dev-lifecycle-bar__btns">
+                          <button
+                            type="button"
+                            className={`proj-life-btn proj-life-btn--active ${
+                              selectedProj.is_developer_started && selectedProj.status === 'ACTIVE'
+                                ? 'is-current'
+                                : ''
+                            }`}
+                            disabled={
+                              selectedProj.status !== 'ACTIVE' ||
+                              Boolean(selectedProj.is_developer_started) ||
+                              Boolean(actionBusy)
+                            }
+                            onClick={() => handleDeveloperStartActive(selectedProj)}
+                          >
+                            <PlayCircle size={14} aria-hidden="true" />
+                            <span>
+                              {actionBusy === `dev_active:${selectedProj.id}`
+                                ? 'Starting...'
+                                : selectedProj.is_developer_started && selectedProj.status === 'ACTIVE'
+                                  ? 'Active (Started)'
+                                  : 'Active'}
+                            </span>
+                          </button>
+
+                          <button
+                            type="button"
+                            className={`proj-life-btn proj-life-btn--completed ${
+                              selectedProj.status === 'COMPLETED' ? 'is-current' : ''
+                            }`}
+                            disabled={selectedProj.status !== 'ACTIVE' || Boolean(actionBusy)}
+                            onClick={() => openDeveloperCompleteModal(selectedProj)}
+                          >
+                            <CheckCircle2 size={14} aria-hidden="true" />
+                            <span>Completed</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            className={`proj-life-btn proj-life-btn--cancelled ${
+                              selectedProj.status === 'CANCELLED' ? 'is-current' : ''
+                            }`}
+                            disabled={selectedProj.status !== 'ACTIVE' || Boolean(actionBusy)}
+                            onClick={() => openDeveloperCancelModal(selectedProj)}
+                          >
+                            <XCircle size={14} aria-hidden="true" />
+                            <span>Cancelled</span>
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  )}
 
                   {/* Developer Request Completion */}
                   {!isClient && selectedProj.status === 'ACTIVE' && (
@@ -1250,6 +1660,425 @@ export function ProjectsPanel({
                 </button>
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* Developer Complete Project Modal (Deployment URL + Completion Summary) */}
+      {completeTarget && (
+        <div
+          className="dev-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="dev-complete-modal-title"
+          onClick={() => !actionBusy && setCompleteTarget(null)}
+        >
+          <div className="dev-modal-card" style={{ maxWidth: 540 }} onClick={(e) => e.stopPropagation()}>
+            <div className="dev-modal-head">
+              <div>
+                <h3 id="dev-complete-modal-title" className="dev-modal-title">
+                  Mark Project Completed
+                </h3>
+                <p className="dev-modal-headline">{completeTarget.title}</p>
+              </div>
+              <button
+                type="button"
+                className="dash-icon-btn"
+                onClick={() => setCompleteTarget(null)}
+                disabled={Boolean(actionBusy)}
+                aria-label="Close completion modal"
+              >
+                <X size={18} aria-hidden="true" />
+              </button>
+            </div>
+
+            <form className="dev-modal-body" onSubmit={handleDeveloperCompleteSubmit}>
+              {completeModalError && (
+                <div className="auth-alert auth-alert--error" role="alert">
+                  <AlertCircle size={18} className="auth-alert__icon" aria-hidden="true" />
+                  <span>{completeModalError}</span>
+                </div>
+              )}
+
+              <div className="dev-field">
+                <label htmlFor="dev-deploy-url" className="dev-label">
+                  Live Deployment URL * (included in client email &amp; dashboard)
+                </label>
+                <input
+                  id="dev-deploy-url"
+                  type="url"
+                  className="dev-input"
+                  placeholder="https://your-project-live.vercel.app"
+                  value={deployUrlInput}
+                  onChange={(e) => setDeployUrlInput(e.target.value)}
+                  required
+                  disabled={Boolean(actionBusy)}
+                />
+              </div>
+
+              <div className="dev-field">
+                <label htmlFor="dev-complete-summary" className="dev-label">
+                  Completion Message / Deliverable Summary *
+                </label>
+                <textarea
+                  id="dev-complete-summary"
+                  rows={4}
+                  className="dev-input dev-textarea"
+                  placeholder="Summarize completed deliverables, deployment instructions, and key notes for the client..."
+                  value={completeSummaryInput}
+                  onChange={(e) => setCompleteSummaryInput(e.target.value)}
+                  maxLength={1500}
+                  required
+                  disabled={Boolean(actionBusy)}
+                />
+              </div>
+
+              <div className="dev-modal-foot" style={{ paddingInline: 0, paddingBottom: 0 }}>
+                <button
+                  type="button"
+                  className="btn-bubble btn-bubble--outline"
+                  onClick={() => setCompleteTarget(null)}
+                  disabled={Boolean(actionBusy)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="proj-btn-success"
+                  disabled={Boolean(actionBusy)}
+                >
+                  {actionBusy === `dev_complete:${completeTarget.id}` ? (
+                    <>
+                      <Loader2 size={14} className="spin-icon" aria-hidden="true" />
+                      <span>Completing &amp; Notifying...</span>
+                    </>
+                  ) : (
+                    <>
+                      <CheckCircle2 size={14} aria-hidden="true" />
+                      <span>Confirm Completed &amp; Send Link</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Developer Cancel Project Confirmation Modal (Requires Explicit Reason) */}
+      {cancelTarget && (
+        <div
+          className="dev-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="dev-cancel-modal-title"
+          onClick={() => !actionBusy && setCancelTarget(null)}
+        >
+          <div className="dev-modal-card" style={{ maxWidth: 520 }} onClick={(e) => e.stopPropagation()}>
+            <div className="dev-modal-head">
+              <div>
+                <h3 id="dev-cancel-modal-title" className="dev-modal-title">
+                  Confirm Project Cancellation
+                </h3>
+                <p className="dev-modal-headline">{cancelTarget.title}</p>
+              </div>
+              <button
+                type="button"
+                className="dash-icon-btn"
+                onClick={() => setCancelTarget(null)}
+                disabled={Boolean(actionBusy)}
+                aria-label="Close cancellation confirmation"
+              >
+                <X size={18} aria-hidden="true" />
+              </button>
+            </div>
+
+            <form className="dev-modal-body" onSubmit={handleDeveloperCancelSubmit}>
+              {cancelModalError && (
+                <div className="auth-alert auth-alert--error" role="alert">
+                  <AlertCircle size={18} className="auth-alert__icon" aria-hidden="true" />
+                  <span>{cancelModalError}</span>
+                </div>
+              )}
+
+              <div className="proj-lifecycle-callout proj-lifecycle-callout--danger">
+                <AlertCircle size={16} aria-hidden="true" />
+                <span>
+                  This action permanently marks the project Cancelled, notifies the client by email
+                  with your reason below, and excludes the project from Completed counts.
+                </span>
+              </div>
+
+              <div className="dev-field">
+                <label htmlFor="dev-cancel-reason" className="dev-label">
+                  Specific Reason for Cancellation *
+                </label>
+                <textarea
+                  id="dev-cancel-reason"
+                  rows={4}
+                  className="dev-input dev-textarea"
+                  placeholder="Provide a clear reason for cancelling this project..."
+                  value={cancelReasonInput}
+                  onChange={(e) => setCancelReasonInput(e.target.value)}
+                  maxLength={1000}
+                  required
+                  disabled={Boolean(actionBusy)}
+                />
+              </div>
+
+              <div className="dev-modal-foot" style={{ paddingInline: 0, paddingBottom: 0 }}>
+                <button
+                  type="button"
+                  className="btn-bubble btn-bubble--outline"
+                  onClick={() => setCancelTarget(null)}
+                  disabled={Boolean(actionBusy)}
+                >
+                  Keep Project
+                </button>
+                <button
+                  type="submit"
+                  className="proj-btn-danger"
+                  disabled={Boolean(actionBusy)}
+                >
+                  {actionBusy === `dev_cancel:${cancelTarget.id}` ? (
+                    <>
+                      <Loader2 size={14} className="spin-icon" aria-hidden="true" />
+                      <span>Cancelling...</span>
+                    </>
+                  ) : (
+                    <>
+                      <XCircle size={14} aria-hidden="true" />
+                      <span>Confirm Cancellation</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Client Assigned Developer Authorized Profile Modal */}
+      {assignedDevProfile && (
+        <div
+          className="dev-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="assigned-dev-modal-title"
+          onClick={() => setAssignedDevProfile(null)}
+        >
+          <div className="dev-modal-card" onClick={(e) => e.stopPropagation()}>
+            <div className="dev-modal-head">
+              <div className="dev-modal-identity">
+                <div className="dev-avatar-circle">
+                  {assignedDevProfile.avatar_url ? (
+                    <img
+                      src={assignedDevProfile.avatar_url}
+                      alt={`${assignedDevProfile.username} profile picture`}
+                    />
+                  ) : (
+                    <span>{assignedDevProfile.username.slice(0, 1).toUpperCase()}</span>
+                  )}
+                </div>
+                <div>
+                  <h3 id="assigned-dev-modal-title" className="dev-modal-title">
+                    {assignedDevProfile.username}
+                  </h3>
+                  {assignedDevProfile.headline && (
+                    <p className="dev-modal-headline">{assignedDevProfile.headline}</p>
+                  )}
+                  <div className="dev-modal-badges">
+                    {assignedDevProfile.experience_level && (
+                      <span className="dev-level-pill">{assignedDevProfile.experience_level}</span>
+                    )}
+                    {assignedDevProfile.specialization && (
+                      <span className="dev-chip dev-chip--orange">
+                        {assignedDevProfile.specialization}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                className="dash-icon-btn"
+                onClick={() => setAssignedDevProfile(null)}
+                aria-label="Close assigned developer profile"
+              >
+                <X size={18} aria-hidden="true" />
+              </button>
+            </div>
+
+            <div className="dev-modal-body">
+              {assignedDevProfile.stats ? (
+                <div className="dev-stats-strip" aria-label="Developer authorized project counts">
+                  <div className="dev-stat-tile dev-stat-tile--green">
+                    <span>Completed</span>
+                    <strong>{assignedDevProfile.stats.completed_projects ?? 0}</strong>
+                  </div>
+                  <div className="dev-stat-tile dev-stat-tile--orange">
+                    <span>Active Work</span>
+                    <strong>{assignedDevProfile.stats.active_projects ?? 0}</strong>
+                  </div>
+                  <div className="dev-stat-tile">
+                    <span>Pending Start</span>
+                    <strong>{assignedDevProfile.stats.pending_projects ?? 0}</strong>
+                  </div>
+                </div>
+              ) : (
+                <p className="dev-hint">
+                  Project statistics have been hidden by the developer&rsquo;s privacy settings.
+                </p>
+              )}
+
+              {assignedDevProfile.about && (
+                <div className="dev-modal-section">
+                  <h4>Professional Introduction</h4>
+                  <p>{assignedDevProfile.about}</p>
+                </div>
+              )}
+
+              <div className="dev-modal-tags-grid">
+                {assignedDevProfile.skills?.length > 0 && (
+                  <div className="dev-modal-section">
+                    <h4>Technical Skills</h4>
+                    <div className="dev-chip-list">
+                      {assignedDevProfile.skills.map((s) => (
+                        <span key={s} className="dev-chip dev-chip--static">
+                          {s}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {assignedDevProfile.languages?.length > 0 && (
+                  <div className="dev-modal-section">
+                    <h4>Languages</h4>
+                    <div className="dev-chip-list">
+                      {assignedDevProfile.languages.map((l) => (
+                        <span key={l} className="dev-chip dev-chip--blue">
+                          {l}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {assignedDevProfile.frameworks?.length > 0 && (
+                  <div className="dev-modal-section">
+                    <h4>Frameworks</h4>
+                    <div className="dev-chip-list">
+                      {assignedDevProfile.frameworks.map((f) => (
+                        <span key={f} className="dev-chip dev-chip--orange">
+                          {f}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {assignedDevProfile.tools?.length > 0 && (
+                  <div className="dev-modal-section">
+                    <h4>Tools</h4>
+                    <div className="dev-chip-list">
+                      {assignedDevProfile.tools.map((t) => (
+                        <span key={t} className="dev-chip dev-chip--static">
+                          {t}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {assignedDevProfile.experience?.length > 0 && (
+                <div className="dev-modal-section">
+                  <h4>
+                    <Briefcase
+                      size={15}
+                      style={{ display: 'inline', marginRight: 6, verticalAlign: '-2px' }}
+                      aria-hidden="true"
+                    />
+                    Authorized Experience
+                  </h4>
+                  <div className="dev-exp-list">
+                    {assignedDevProfile.experience.map((exp, idx) => (
+                      <div key={exp.id || idx} className="dev-exp-card">
+                        <div className="dev-exp-card__head">
+                          <strong>{exp.project_name}</strong>
+                          {exp.role && <span className="dev-level-pill">{exp.role}</span>}
+                        </div>
+                        {exp.description && <p className="dev-modal-p">{exp.description}</p>}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {(assignedDevProfile.portfolio_links?.github ||
+                assignedDevProfile.portfolio_links?.linkedin ||
+                assignedDevProfile.portfolio_links?.portfolio) && (
+                <div className="dev-modal-section">
+                  <h4>
+                    <Globe
+                      size={15}
+                      style={{ display: 'inline', marginRight: 6, verticalAlign: '-2px' }}
+                      aria-hidden="true"
+                    />
+                    Authorized Links
+                  </h4>
+                  <div className="dev-modal-links-row">
+                    {assignedDevProfile.portfolio_links.github && (
+                      <a
+                        href={assignedDevProfile.portfolio_links.github}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="dev-modal-link-pill"
+                      >
+                        <ExternalLink size={13} aria-hidden="true" />
+                        <span>GitHub</span>
+                      </a>
+                    )}
+                    {assignedDevProfile.portfolio_links.linkedin && (
+                      <a
+                        href={assignedDevProfile.portfolio_links.linkedin}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="dev-modal-link-pill"
+                      >
+                        <ExternalLink size={13} aria-hidden="true" />
+                        <span>LinkedIn</span>
+                      </a>
+                    )}
+                    {assignedDevProfile.portfolio_links.portfolio && (
+                      <a
+                        href={assignedDevProfile.portfolio_links.portfolio}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="dev-modal-link-pill"
+                      >
+                        <ExternalLink size={13} aria-hidden="true" />
+                        <span>Portfolio</span>
+                      </a>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="dev-modal-foot">
+              <span className="dev-hint">
+                Showing only information authorized by the developer for client visibility.
+              </span>
+              <button
+                type="button"
+                className="btn-bubble btn-bubble--outline"
+                onClick={() => setAssignedDevProfile(null)}
+              >
+                Close
+              </button>
+            </div>
           </div>
         </div>
       )}

@@ -107,6 +107,19 @@ export function AuthProvider({ children }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
+  const updateUser = useCallback((partialUser) => {
+    if (!partialUser) return
+    setSessionState((prev) => {
+      if (!prev) return prev
+      const next = {
+        ...prev,
+        user: { ...prev.user, ...partialUser },
+      }
+      writeStoredSession(next)
+      return next
+    })
+  }, [])
+
   const logout = useCallback(async () => {
     const token = sessionState?.accessToken
     try {
@@ -137,6 +150,7 @@ export function AuthProvider({ children }) {
       sessionVerified: Boolean(accessToken && verifiedToken === accessToken),
       verifying,
       setVerifiedSession,
+      updateUser,
       clearSession,
       logout,
     }),
@@ -149,6 +163,7 @@ export function AuthProvider({ children }) {
       verifiedToken,
       verifying,
       setVerifiedSession,
+      updateUser,
       clearSession,
       logout,
     ],

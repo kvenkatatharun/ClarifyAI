@@ -16,9 +16,11 @@ from email_service import (
     prewarm_smtp_connection,
     send_login_notification_email,
     send_otp_email,
+    send_password_changed_email,
     send_password_reset_email,
     send_welcome_email,
 )
+from preferences_service import should_deliver_notification
 from rate_limit import rate_limit
 from supabase_client import (
     create_admin_client,
@@ -32,6 +34,7 @@ auth_bp = Blueprint("auth", __name__, url_prefix="/api/auth")
 _AUTH_BG_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="clarifyai-auth-bg")
 _REAL_SEND_WELCOME_EMAIL = send_welcome_email
 _REAL_SEND_LOGIN_EMAIL = send_login_notification_email
+_REAL_SEND_PWD_CHANGED_EMAIL = send_password_changed_email
 
 VALID_ROLES = {"client", "developer"}
 USERNAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{2,29}$")
@@ -114,6 +117,56 @@ def _fetch_profile_by_user_id(admin_client, user_id: str) -> dict | None:
     )
     rows = getattr(resp, "data", None) or []
     return rows[0] if rows else None
+
+
+def update_account_username(admin_client, user_id: str, raw_username: object) -> tuple[str | None, str | None, int]:
+    """
+    Validate and atomically update public.profiles.username for an existing user UUID.
+    Never modifies email, role, or Supabase user UUID.
+    """
+    cleaned = str(raw_username or "").strip()
+    if err := _validate_username(cleaned):
+        return None, err, 400
+
+    existing = (
+        admin_client.table("profiles")
+        .select("id, username")
+        .ilike("username", cleaned)
+        .limit(5)
+        .execute()
+        .data
+        or []
+    )
+    for row in existing:
+        if str(row.get("id")) != str(user_id):
+            return None, "That username is already taken.", 409
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    try:
+        try:
+            admin_client.table("profiles").update(
+                {"username": cleaned, "updated_at": now_iso}
+            ).eq("id", str(user_id)).execute()
+        except Exception as exc:
+            if "updated_at" in str(exc).lower():
+                admin_client.table("profiles").update({"username": cleaned}).eq("id", str(user_id)).execute()
+            else:
+                raise
+    except Exception as exc:
+        err_low = str(exc).lower()
+        if "unique" in err_low or "23505" in err_low or "username" in err_low:
+            return None, "That username is already taken.", 409
+        return None, "Unable to update username right now.", 500
+
+    # Sync non-authoritative Auth user_metadata display username cleanly without touching role
+    try:
+        admin_client.auth.admin.update_user_by_id(
+            str(user_id), {"user_metadata": {"username": cleaned}}
+        )
+    except Exception:
+        pass
+
+    return cleaned, None, 200
 
 
 def verify_authenticated_session(token: str) -> tuple[dict | None, tuple | None]:
@@ -688,24 +741,28 @@ def verify_otp():
     login_email_sent = True
     ist_now = datetime.now(ZoneInfo(Config.TIMEZONE))
     formatted_ist = ist_now.strftime("%d %b %Y, %I:%M %p IST")
-    if send_login_notification_email is _REAL_SEND_LOGIN_EMAIL:
-        dispatch_email_async(
-            send_login_notification_email,
-            to_email=profile["email"],
-            username=profile["username"],
-            formatted_ist_time=formatted_ist,
-            role=stored_role,
-        )
-    else:
-        try:
-            send_login_notification_email(
+    wants_activity_email = should_deliver_notification(
+        admin_client, user_id, event_type="ACCOUNT_ACTIVITY", channel="email"
+    )
+    if wants_activity_email:
+        if send_login_notification_email is _REAL_SEND_LOGIN_EMAIL:
+            dispatch_email_async(
+                send_login_notification_email,
                 to_email=profile["email"],
                 username=profile["username"],
                 formatted_ist_time=formatted_ist,
                 role=stored_role,
             )
-        except EmailSendError:
-            login_email_sent = False
+        else:
+            try:
+                send_login_notification_email(
+                    to_email=profile["email"],
+                    username=profile["username"],
+                    formatted_ist_time=formatted_ist,
+                    role=stored_role,
+                )
+            except EmailSendError:
+                login_email_sent = False
 
     return (
         jsonify(
@@ -828,6 +885,36 @@ def resend_otp():
     )
 
 
+def send_recovery_email_for_account(admin_client, verified_email: str, username: str) -> tuple[bool, str | None]:
+    """Shared Supabase recovery link + SMTP dispatch helper used by both Login and Dashboard Settings."""
+    try:
+        link_resp = admin_client.auth.admin.generate_link(
+            {
+                "type": "recovery",
+                "email": verified_email,
+                "options": {"redirect_to": f"{Config.FRONTEND_URL}/reset-password"},
+            }
+        )
+        action_link = getattr(getattr(link_resp, "properties", None), "action_link", None)
+        if not action_link:
+            return False, "UNABLE_TO_GENERATE"
+    except AuthApiError:
+        return False, "USER_NOT_FOUND"
+    except Exception:
+        return False, "UNABLE_TO_GENERATE"
+
+    try:
+        send_password_reset_email(
+            to_email=verified_email,
+            username=username,
+            reset_link=str(action_link),
+        )
+    except EmailSendError:
+        return False, "EMAIL_FAILED"
+
+    return True, None
+
+
 @auth_bp.post("/forgot-password")
 @rate_limit(max_requests=6, window_seconds=60, scope="auth_forgot_password")
 def forgot_password():
@@ -861,49 +948,24 @@ def forgot_password():
     verified_email = profile.get("email") or email
     username = profile.get("username") or verified_email.split("@")[0]
 
-    try:
-        link_resp = admin_client.auth.admin.generate_link(
-            {
-                "type": "recovery",
-                "email": verified_email,
-                "options": {"redirect_to": f"{Config.FRONTEND_URL}/reset-password"},
-            }
-        )
-        action_link = getattr(getattr(link_resp, "properties", None), "action_link", None)
-        if not action_link:
+    ok, err_code = send_recovery_email_for_account(admin_client, verified_email, username)
+    if not ok:
+        if err_code == "USER_NOT_FOUND":
+            return jsonify({"message": NEUTRAL_RESET_MESSAGE}), 200
+        if err_code == "EMAIL_FAILED":
             return (
                 jsonify(
                     {
-                        "error": "Unable to generate a password reset link right now. Please try again.",
+                        "error": "Unable to send the password reset email right now. Please try again.",
                         "retryable": True,
                     }
                 ),
                 503,
             )
-    except AuthApiError:
-        return jsonify({"message": NEUTRAL_RESET_MESSAGE}), 200
-    except Exception:
         return (
             jsonify(
                 {
                     "error": "Unable to generate a password reset link right now. Please try again.",
-                    "retryable": True,
-                }
-            ),
-            503,
-        )
-
-    try:
-        send_password_reset_email(
-            to_email=verified_email,
-            username=username,
-            reset_link=str(action_link),
-        )
-    except EmailSendError:
-        return (
-            jsonify(
-                {
-                    "error": "Unable to send the password reset email right now. Please try again.",
                     "retryable": True,
                 }
             ),
@@ -988,6 +1050,31 @@ def reset_password():
             admin_client.auth.admin.sign_out(recovery_jwt, "local")
         except Exception:
             pass
+
+    # Mandatory security notification to primary registered email
+    try:
+        prof = _fetch_profile_by_user_id(admin_client, user_id)
+        if prof and prof.get("email"):
+            ist_time = datetime.now(ZoneInfo(Config.TIMEZONE)).strftime("%d %b %Y, %I:%M %p IST")
+            if send_password_changed_email is _REAL_SEND_PWD_CHANGED_EMAIL:
+                dispatch_email_async(
+                    send_password_changed_email,
+                    to_email=prof["email"],
+                    username=prof.get("username") or "User",
+                    formatted_ist_time=ist_time,
+                    role=_normalize_role(prof.get("role")) or "client",
+                    via_recovery=True,
+                )
+            else:
+                send_password_changed_email(
+                    to_email=prof["email"],
+                    username=prof.get("username") or "User",
+                    formatted_ist_time=ist_time,
+                    role=_normalize_role(prof.get("role")) or "client",
+                    via_recovery=True,
+                )
+    except Exception:
+        pass
 
     return (
         jsonify(

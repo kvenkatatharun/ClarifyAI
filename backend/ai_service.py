@@ -29,6 +29,7 @@ AI_JOB_TIMEOUT_SECONDS = 240
 _EXECUTOR = ThreadPoolExecutor(max_workers=3, thread_name_prefix="clarifyai-ai")
 _RUNTIME_LOCK = threading.Lock()
 _ACTIVE_FUTURES: dict[str, object] = {}
+_PREASSEMBLED_CONTEXT_CACHE: dict[str, dict] = {}
 _GEMINI_HTTP_LOCK = threading.Lock()
 _GEMINI_HTTP_CLIENT: httpx.Client | None = None
 
@@ -1115,9 +1116,17 @@ def recover_stale_ai_runs(admin_client, project_id: str | None = None, *, mark_i
     return cleaned
 
 
-def _execute_ai_run_worker(run_id: str, project_id: str, developer_id: str, run_mode: str, based_on_report_id: str | None) -> None:
+def _execute_ai_run_worker(
+    run_id: str,
+    project_id: str,
+    developer_id: str,
+    run_mode: str,
+    based_on_report_id: str | None,
+) -> None:
     admin_client = create_admin_client()
     now_iso = _now_utc().isoformat()
+    with _RUNTIME_LOCK:
+        preassembled_context = _PREASSEMBLED_CONTEXT_CACHE.pop(run_id, None)
     try:
         (
             admin_client.table("ai_analysis_runs")
@@ -1127,20 +1136,23 @@ def _execute_ai_run_worker(run_id: str, project_id: str, developer_id: str, run_
             .execute()
         )
 
-        based_on_report = None
-        if based_on_report_id:
-            prev_rows = (
-                admin_client.table("ai_analysis_reports")
-                .select("*")
-                .eq("id", based_on_report_id)
-                .limit(1)
-                .execute()
-                .data
-                or []
-            )
-            based_on_report = prev_rows[0] if prev_rows else None
+        if preassembled_context is not None:
+            context = preassembled_context
+        else:
+            based_on_report = None
+            if based_on_report_id:
+                prev_rows = (
+                    admin_client.table("ai_analysis_reports")
+                    .select("*")
+                    .eq("id", based_on_report_id)
+                    .limit(1)
+                    .execute()
+                    .data
+                    or []
+                )
+                based_on_report = prev_rows[0] if prev_rows else None
 
-        context = assemble_project_context(admin_client, project_id, based_on_report=based_on_report)
+            context = assemble_project_context(admin_client, project_id, based_on_report=based_on_report)
         system_instruction, user_prompt = _build_gemini_prompts(context, run_mode)
         raw_json = call_gemini_structured_json(system_instruction, user_prompt)
 
@@ -1266,6 +1278,7 @@ def _execute_ai_run_worker(run_id: str, project_id: str, developer_id: str, run_
     finally:
         with _RUNTIME_LOCK:
             _ACTIVE_FUTURES.pop(run_id, None)
+            _PREASSEMBLED_CONTEXT_CACHE.pop(run_id, None)
 
 
 def submit_background_ai_run(
@@ -1279,6 +1292,7 @@ def submit_background_ai_run(
     based_on_report_id: str | None = None,
     snapshot_summary: dict | None = None,
     unreadable_docs: list[dict] | None = None,
+    preassembled_context: dict | None = None,
 ) -> dict:
     """Create a QUEUED run row (guarded by DB unique partial index) and dispatch background worker."""
     now_dt = _now_utc()
@@ -1311,6 +1325,10 @@ def submit_background_ai_run(
     )
     run_row = inserted[0]
     run_id = str(run_row["id"])
+
+    if preassembled_context is not None:
+        with _RUNTIME_LOCK:
+            _PREASSEMBLED_CONTEXT_CACHE[run_id] = preassembled_context
 
     future = _EXECUTOR.submit(
         _execute_ai_run_worker,

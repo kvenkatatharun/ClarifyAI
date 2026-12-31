@@ -14,6 +14,7 @@ import {
 import { SparkleEffect } from '../SparkleEffect'
 import { ApiError, authApi } from '../../services/api'
 import { useSparkleBursts } from '../../shared/useSparkleBursts'
+import { ClientProfileInfoBlock } from './ClientProfileInfoBlock'
 import './ProjectsPanels.css'
 
 const STATUS_TABS = ['', 'PENDING', 'ACCEPTED', 'DECLINED', 'EXPIRED']
@@ -241,6 +242,13 @@ export function InvitationsPanel({ role = 'client', accessToken, onInvitationsCh
                     <h5>Invitation Message</h5>
                     <p>{inv.invitation_message}</p>
                   </div>
+                )}
+
+                {isDeveloper && inv.client_profile && (
+                  <ClientProfileInfoBlock
+                    clientProfile={inv.client_profile}
+                    heading="Client Profile Information"
+                  />
                 )}
 
                 <div className="proj-meta-list">

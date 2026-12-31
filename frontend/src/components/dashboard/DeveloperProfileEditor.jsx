@@ -5,6 +5,7 @@ import {
   Briefcase,
   Camera,
   CheckCircle2,
+  Edit3,
   ExternalLink,
   Eye,
   EyeOff,
@@ -120,7 +121,9 @@ function TagInputField({ id, label, placeholder, items, onChange }) {
   )
 }
 
-export function DeveloperProfileEditor({ accessToken, username }) {
+const USERNAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{2,29}$/
+
+export function DeveloperProfileEditor({ accessToken, username, onUsernameUpdated }) {
   const shouldReduceMotion = useReducedMotion()
   const { bursts, triggerBurst } = useSparkleBursts()
 
@@ -132,12 +135,20 @@ export function DeveloperProfileEditor({ accessToken, username }) {
   const [schemaMissing, setSchemaMissing] = useState(false)
   const [showPublicPreview, setShowPublicPreview] = useState(false)
 
+  const [editableUsername, setEditableUsername] = useState(username || '')
+  const [editingUsername, setEditingUsername] = useState(false)
+  const [usernameDraft, setUsernameDraft] = useState(username || '')
+  const [savingUsername, setSavingUsername] = useState(false)
+
   const [avatarUrl, setAvatarUrl] = useState(null)
   const [hasAvatar, setHasAvatar] = useState(false)
   const [headline, setHeadline] = useState('')
   const [about, setAbout] = useState('')
   const [experienceLevel, setExperienceLevel] = useState('')
   const [specialization, setSpecialization] = useState('')
+  const [currentCompany, setCurrentCompany] = useState('')
+  const [cityName, setCityName] = useState('')
+  const [presentAddress, setPresentAddress] = useState('')
   const [languages, setLanguages] = useState([])
   const [frameworks, setFrameworks] = useState([])
   const [tools, setTools] = useState([])
@@ -150,7 +161,13 @@ export function DeveloperProfileEditor({ accessToken, username }) {
   })
   const [isListed, setIsListed] = useState(true)
   const [visibility, setVisibility] = useState(EMPTY_VISIBILITY)
-  const [stats, setStats] = useState({ completed_projects: 0 })
+  const [stats, setStats] = useState({
+    total_assigned_projects: 0,
+    completed_projects: 0,
+    pending_projects: 0,
+    active_projects: 0,
+    cancelled_projects: 0,
+  })
   const [publicPreview, setPublicPreview] = useState(null)
 
   useEffect(() => {
@@ -160,12 +177,17 @@ export function DeveloperProfileEditor({ accessToken, username }) {
       .then((res) => {
         if (cancelled) return
         const p = res.profile || {}
+        setEditableUsername((prev) => p.username || prev)
+        setUsernameDraft((prev) => p.username || prev)
         setAvatarUrl(p.avatar_url || null)
         setHasAvatar(Boolean(p.has_avatar))
         setHeadline(p.headline || '')
         setAbout(p.about || '')
         setExperienceLevel(p.experience_level || '')
         setSpecialization(p.specialization || '')
+        setCurrentCompany(p.current_company || '')
+        setCityName(p.city_name || '')
+        setPresentAddress(p.present_address || '')
         setLanguages(p.languages || [])
         setFrameworks(p.frameworks || [])
         setTools(p.tools || [])
@@ -183,7 +205,15 @@ export function DeveloperProfileEditor({ accessToken, username }) {
         })
         setIsListed(p.is_listed !== undefined ? Boolean(p.is_listed) : true)
         setVisibility({ ...EMPTY_VISIBILITY, ...(p.visibility_settings || {}) })
-        setStats(p.stats || { completed_projects: 0 })
+        setStats(
+          p.stats || {
+            total_assigned_projects: 0,
+            completed_projects: 0,
+            pending_projects: 0,
+            active_projects: 0,
+            cancelled_projects: 0,
+          },
+        )
         setPublicPreview(res.public_preview || null)
         setSchemaMissing(false)
         setLoading(false)
@@ -293,12 +323,51 @@ export function DeveloperProfileEditor({ accessToken, username }) {
     }
   }
 
+  const handleSaveUsernameOnly = async () => {
+    const cleaned = usernameDraft.trim()
+    setErrorMsg('')
+    setSuccessMsg('')
+    if (!USERNAME_RE.test(cleaned)) {
+      setErrorMsg(
+        'Username must be 3 to 30 characters using only letters, numbers, underscores, or hyphens (starting with a letter or number).',
+      )
+      return
+    }
+    if (cleaned === editableUsername) {
+      setEditingUsername(false)
+      return
+    }
+    setSavingUsername(true)
+    try {
+      const res = await authApi.updateAccountUsername(accessToken, cleaned)
+      const nextName = res.username || cleaned
+      setEditableUsername(nextName)
+      setUsernameDraft(nextName)
+      setEditingUsername(false)
+      setSuccessMsg(res.message || `Username updated to ${nextName}.`)
+      onUsernameUpdated?.(res.user || { username: nextName })
+    } catch (err) {
+      setErrorMsg(err?.message || 'Unable to update username.')
+    } finally {
+      setSavingUsername(false)
+    }
+  }
+
   const handleSave = async (event) => {
     event.preventDefault()
     if (saving) return
     triggerBurst(event)
     setErrorMsg('')
     setSuccessMsg('')
+
+    const cleanedUsername = editableUsername.trim()
+    if (!USERNAME_RE.test(cleanedUsername)) {
+      setErrorMsg(
+        'Username must be 3 to 30 characters using only letters, numbers, underscores, or hyphens (starting with a letter or number).',
+      )
+      return
+    }
+
     setSaving(true)
 
     const formattedExperience = experience.map((item) => ({
@@ -315,10 +384,14 @@ export function DeveloperProfileEditor({ accessToken, username }) {
 
     try {
       const res = await authApi.updateDeveloperProfile(accessToken, {
+        username: cleanedUsername,
         headline,
         about,
         experience_level: experienceLevel,
         specialization,
+        current_company: currentCompany,
+        city_name: cityName,
+        present_address: presentAddress,
         languages,
         frameworks,
         tools,
@@ -329,13 +402,28 @@ export function DeveloperProfileEditor({ accessToken, username }) {
         visibility_settings: visibility,
       })
       const p = res.profile || {}
+      const savedName = p.username || cleanedUsername
+      setEditableUsername(savedName)
+      setUsernameDraft(savedName)
+      setCurrentCompany(p.current_company || '')
+      setCityName(p.city_name || '')
+      setPresentAddress(p.present_address || '')
       setLanguages(p.languages || [])
       setFrameworks(p.frameworks || [])
       setTools(p.tools || [])
       setSkills(p.skills || [])
-      setStats(p.stats || { completed_projects: 0 })
+      setStats(
+        p.stats || {
+          total_assigned_projects: 0,
+          completed_projects: 0,
+          pending_projects: 0,
+          active_projects: 0,
+          cancelled_projects: 0,
+        },
+      )
       setPublicPreview(res.public_preview || null)
       setSuccessMsg(res.message || 'Developer profile saved!')
+      onUsernameUpdated?.(res.user || { username: savedName })
     } catch (err) {
       setErrorMsg(err?.message || 'Unable to save developer profile.')
     } finally {
@@ -404,6 +492,64 @@ export function DeveloperProfileEditor({ accessToken, username }) {
           </div>
         ) : (
           <>
+            {/* Live Database Developer Profile & Dynamic Project Stats Summary */}
+            <div className="dev-summary-card" aria-label="Developer profile summary and live statistics">
+              <div className="dev-summary-card__identity">
+                <div className="dev-avatar-circle">
+                  {avatarUrl ? (
+                    <img src={avatarUrl} alt={`${editableUsername || username} profile`} />
+                  ) : (
+                    <span>{(editableUsername || username).slice(0, 1).toUpperCase()}</span>
+                  )}
+                </div>
+                <div className="dev-summary-card__info">
+                  <div className="dev-summary-card__name-row">
+                    <h3>{editableUsername || username}</h3>
+                    {experienceLevel && <span className="dev-level-pill">{experienceLevel}</span>}
+                    {specialization && (
+                      <span className="dev-chip dev-chip--orange">{specialization}</span>
+                    )}
+                  </div>
+                  <p className="dev-summary-card__role">
+                    {headline || 'Add your professional role / headline below'}
+                  </p>
+                  {about && <p className="dev-summary-card__bio">{about}</p>}
+                  {(skills.length > 0 || languages.length > 0 || frameworks.length > 0 || tools.length > 0) && (
+                    <div className="dev-chip-list" style={{ marginTop: 8 }}>
+                      {[...skills, ...languages, ...frameworks, ...tools].slice(0, 12).map((tag) => (
+                        <span key={tag} className="dev-chip dev-chip--blue">
+                          {tag}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <div className="dev-stats-strip" aria-label="Live Supabase project statistics">
+                <div className="dev-stat-tile">
+                  <span>Total Assigned</span>
+                  <strong>{stats.total_assigned_projects ?? 0}</strong>
+                </div>
+                <div className="dev-stat-tile dev-stat-tile--green">
+                  <span>Completed</span>
+                  <strong>{stats.completed_projects ?? 0}</strong>
+                </div>
+                <div className="dev-stat-tile dev-stat-tile--orange">
+                  <span>Active Work</span>
+                  <strong>{stats.active_projects ?? 0}</strong>
+                </div>
+                <div className="dev-stat-tile">
+                  <span>Pending Start</span>
+                  <strong>{stats.pending_projects ?? 0}</strong>
+                </div>
+                <div className="dev-stat-tile dev-stat-tile--red">
+                  <span>Cancelled</span>
+                  <strong>{stats.cancelled_projects ?? 0}</strong>
+                </div>
+              </div>
+            </div>
+
             {showPublicPreview && (
               <div className="dev-public-preview-box">
                 <div className="dev-public-preview-box__head">
@@ -455,7 +601,56 @@ export function DeveloperProfileEditor({ accessToken, username }) {
                     )}
                   </div>
                   <div className="dev-avatar-actions">
-                    <div className="dev-avatar-name">{username}</div>
+                    {editingUsername ? (
+                      <div className="dev-username-edit-row">
+                        <input
+                          type="text"
+                          className="dev-input dev-username-input"
+                          value={usernameDraft}
+                          onChange={(e) => setUsernameDraft(e.target.value)}
+                          maxLength={30}
+                          aria-label="Edit developer username"
+                          autoFocus
+                        />
+                        <button
+                          type="button"
+                          className="proj-tab-btn proj-tab-btn--active"
+                          onClick={handleSaveUsernameOnly}
+                          disabled={savingUsername}
+                        >
+                          {savingUsername ? 'Saving...' : 'Save'}
+                        </button>
+                        <button
+                          type="button"
+                          className="proj-tab-btn"
+                          onClick={() => {
+                            setUsernameDraft(editableUsername)
+                            setEditingUsername(false)
+                          }}
+                          disabled={savingUsername}
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="dev-username-edit-row">
+                        <div className="dev-avatar-name">{editableUsername || username}</div>
+                        <button
+                          type="button"
+                          className="proj-tab-btn"
+                          style={{ padding: '4px 10px', fontSize: '0.75rem' }}
+                          onClick={() => {
+                            setUsernameDraft(editableUsername || username)
+                            setEditingUsername(true)
+                            setErrorMsg('')
+                            setSuccessMsg('')
+                          }}
+                        >
+                          <Edit3 size={12} style={{ marginRight: 4, verticalAlign: '-1px' }} aria-hidden="true" />
+                          Edit Username
+                        </button>
+                      </div>
+                    )}
                     <div className="dev-hint">PNG, JPEG or WebP (max 2 MB, private storage)</div>
                     <div className="dev-avatar-btns">
                       <label className="dev-file-btn">
@@ -574,6 +769,73 @@ export function DeveloperProfileEditor({ accessToken, username }) {
                     value={about}
                     onChange={(e) => setAbout(e.target.value)}
                     maxLength={2500}
+                  />
+                </div>
+              </div>
+
+              {/* Update 1 & 2: Editable Username + Current Company, City Name, Present Address */}
+              <div className="dev-subpanel">
+                <h3 className="dev-subpanel__title">
+                  <Briefcase size={17} aria-hidden="true" />
+                  <span>Identity &amp; Location Details</span>
+                </h3>
+                <div className="dev-three-col">
+                  <div className="dev-field">
+                    <label htmlFor="dev-username-input" className="dev-label">
+                      Username *
+                    </label>
+                    <input
+                      id="dev-username-input"
+                      type="text"
+                      className="dev-input"
+                      value={editableUsername}
+                      onChange={(e) => setEditableUsername(e.target.value)}
+                      maxLength={30}
+                      required
+                    />
+                  </div>
+                  <div className="dev-field">
+                    <label htmlFor="dev-current-company" className="dev-label">
+                      Current Company
+                    </label>
+                    <input
+                      id="dev-current-company"
+                      type="text"
+                      className="dev-input"
+                      placeholder="e.g. ClarifyLabs Pvt Ltd or Freelance"
+                      value={currentCompany}
+                      onChange={(e) => setCurrentCompany(e.target.value)}
+                      maxLength={140}
+                    />
+                  </div>
+                  <div className="dev-field">
+                    <label htmlFor="dev-city-name" className="dev-label">
+                      City Name
+                    </label>
+                    <input
+                      id="dev-city-name"
+                      type="text"
+                      className="dev-input"
+                      placeholder="e.g. Hyderabad, Bengaluru..."
+                      value={cityName}
+                      onChange={(e) => setCityName(e.target.value)}
+                      maxLength={100}
+                    />
+                  </div>
+                </div>
+
+                <div className="dev-field">
+                  <label htmlFor="dev-present-address" className="dev-label">
+                    Present Address
+                  </label>
+                  <textarea
+                    id="dev-present-address"
+                    rows={2}
+                    className="dev-input dev-textarea"
+                    placeholder="Street, area, city, state, postal code"
+                    value={presentAddress}
+                    onChange={(e) => setPresentAddress(e.target.value)}
+                    maxLength={500}
                   />
                 </div>
               </div>

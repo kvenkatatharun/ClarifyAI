@@ -184,14 +184,36 @@ export function AiAnalysisPanel({ accessToken, onUpdated }) {
 
   const activeRun = statusPayload?.active_run || null
 
-  // Poll every 3s cleanly while background job is QUEUED / RUNNING
+  // Poll every 3s cleanly using lightweight mode (?poll=1) while QUEUED / RUNNING,
+  // fetching the full report JSONB only once the active job transitions to finished.
   useEffect(() => {
     if (!selectedProjectId || !activeRun) return undefined
+    let cancelled = false
     const timer = window.setInterval(() => {
-      loadAiStatus(selectedProjectId, { quiet: true })
+      authApi
+        .getProjectAiStatus(accessToken, selectedProjectId, { poll: true })
+        .then((res) => {
+          if (cancelled) return
+          if (!res.active_run) {
+            loadAiStatus(selectedProjectId, { quiet: true })
+            return
+          }
+          setStatusPayload((prev) => ({
+            ...(prev || {}),
+            ai_config: res.ai_config || prev?.ai_config,
+            schema_ready: res.schema_ready,
+            project_status: res.project_status,
+            runs: res.runs || prev?.runs || [],
+            active_run: res.active_run || null,
+          }))
+        })
+        .catch(() => {})
     }, 3000)
-    return () => window.clearInterval(timer)
-  }, [selectedProjectId, activeRun, loadAiStatus])
+    return () => {
+      cancelled = true
+      window.clearInterval(timer)
+    }
+  }, [accessToken, selectedProjectId, activeRun, loadAiStatus])
 
   const selectedProject = projects.find((p) => p.id === selectedProjectId) || null
   const runs = statusPayload?.runs || []

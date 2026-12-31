@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { motion, useReducedMotion } from 'framer-motion'
 import {
   AlertCircle,
@@ -24,6 +24,7 @@ import {
 import { SparkleEffect } from '../SparkleEffect'
 import { ApiError, authApi } from '../../services/api'
 import { useSparkleBursts } from '../../shared/useSparkleBursts'
+import { ClientProfileInfoBlock } from './ClientProfileInfoBlock'
 import './ProjectsPanels.css'
 
 function formatIst(iso) {
@@ -103,24 +104,65 @@ export function ProjectDocumentsWidget({
   onUpdated,
 }) {
   const [docs, setDocs] = useState(() => initialDocuments || [])
+  const [docsTotal, setDocsTotal] = useState(() => (initialDocuments ? initialDocuments.length : 0))
+  const [docsHasMore, setDocsHasMore] = useState(false)
+  const [loadingMoreDocs, setLoadingMoreDocs] = useState(false)
   const [loading, setLoading] = useState(() => initialDocuments === null)
   const [schemaMissing, setSchemaMissing] = useState(false)
   const [errorMsg, setErrorMsg] = useState('')
   const [noticeMsg, setNoticeMsg] = useState('')
   const [uploading, setUploading] = useState(false)
+  const [uploadProgress, setUploadProgress] = useState(null)
   const [downloadingId, setDownloadingId] = useState('')
   const [selectedFile, setSelectedFile] = useState(null)
   const [category, setCategory] = useState('REQUIREMENT_DOC')
   const [description, setDescription] = useState('')
+  const docFileInputRef = useRef(null)
+  const uploadLockRef = useRef(false)
+
+  const loadDocumentsPage = useCallback(
+    async ({ offset = 0, append = false } = {}) => {
+      if (!projectId) return
+      if (!append) {
+        setLoading(true)
+      } else {
+        setLoadingMoreDocs(true)
+      }
+      setErrorMsg('')
+      try {
+        const res = await authApi.listProjectDocuments(accessToken, projectId, {
+          limit: 25,
+          offset,
+        })
+        const nextDocs = res.documents || []
+        setDocs((prev) => (append ? [...prev, ...nextDocs] : nextDocs))
+        setDocsTotal(typeof res.total === 'number' ? res.total : nextDocs.length)
+        setDocsHasMore(Boolean(res.has_more))
+        setSchemaMissing(res.schema_ready === false)
+      } catch (err) {
+        if (err instanceof ApiError && err.data?.code === 'SCHEMA_MISSING') {
+          setSchemaMissing(true)
+        }
+        setErrorMsg(err?.message || 'Unable to load documents.')
+      } finally {
+        setLoading(false)
+        setLoadingMoreDocs(false)
+      }
+    },
+    [accessToken, projectId],
+  )
 
   useEffect(() => {
     if (initialDocuments !== null || !projectId) return undefined
     let active = true
     authApi
-      .listProjectDocuments(accessToken, projectId)
+      .listProjectDocuments(accessToken, projectId, { limit: 25, offset: 0 })
       .then((res) => {
         if (!active) return
-        setDocs(res.documents || [])
+        const nextDocs = res.documents || []
+        setDocs(nextDocs)
+        setDocsTotal(typeof res.total === 'number' ? res.total : nextDocs.length)
+        setDocsHasMore(Boolean(res.has_more))
         setSchemaMissing(res.schema_ready === false)
         setLoading(false)
       })
@@ -138,14 +180,15 @@ export function ProjectDocumentsWidget({
   }, [accessToken, projectId, initialDocuments])
 
   const refreshDocs = async () => {
-    const res = await authApi.listProjectDocuments(accessToken, projectId)
-    setDocs(res.documents || [])
+    await loadDocumentsPage({ offset: 0, append: false })
   }
 
   const handleUpload = async (e) => {
     e.preventDefault()
-    if (!selectedFile || uploading) return
+    if (!selectedFile || uploading || uploadLockRef.current) return
+    uploadLockRef.current = true
     setUploading(true)
+    setUploadProgress(0)
     setErrorMsg('')
     setNoticeMsg('')
     try {
@@ -155,8 +198,10 @@ export function ProjectDocumentsWidget({
         selectedFile,
         category,
         description,
+        (pct) => setUploadProgress(pct),
       )
       setSelectedFile(null)
+      if (docFileInputRef.current) docFileInputRef.current.value = ''
       setDescription('')
       setNoticeMsg(res.message || 'Document uploaded securely.')
       await refreshDocs()
@@ -164,7 +209,9 @@ export function ProjectDocumentsWidget({
     } catch (err) {
       setErrorMsg(err?.message || 'Unable to upload document.')
     } finally {
+      uploadLockRef.current = false
       setUploading(false)
+      setUploadProgress(null)
     }
   }
 
@@ -187,9 +234,21 @@ export function ProjectDocumentsWidget({
   return (
     <div className="proj-wrap">
       {errorMsg && (
-        <div className="auth-alert auth-alert--error" role="alert">
-          <AlertCircle size={18} className="auth-alert__icon" aria-hidden="true" />
-          <span>{errorMsg}</span>
+        <div className="auth-alert auth-alert--error clarify-retry-row" role="alert">
+          <div className="clarify-retry-row__msg">
+            <AlertCircle size={18} className="auth-alert__icon" aria-hidden="true" />
+            <span>{errorMsg}</span>
+          </div>
+          {!schemaMissing && (
+            <button
+              type="button"
+              className="btn-bubble btn-bubble--outline dev-card-btn"
+              onClick={() => refreshDocs()}
+              disabled={loading || uploading}
+            >
+              Retry
+            </button>
+          )}
         </div>
       )}
       {noticeMsg && (
@@ -210,6 +269,7 @@ export function ProjectDocumentsWidget({
           </div>
           <div className="ws-doc-upload-row">
             <input
+              ref={docFileInputRef}
               type="file"
               className="dev-input"
               aria-label="Choose project document"
@@ -255,6 +315,20 @@ export function ProjectDocumentsWidget({
             maxLength={280}
             disabled={uploading}
           />
+          {uploadProgress !== null && (
+            <div className="ws-upload-progress" role="status" aria-live="polite">
+              <div className="ws-upload-progress__meta">
+                <span>Uploading document to private storage...</span>
+                <strong>{uploadProgress}%</strong>
+              </div>
+              <div className="ws-upload-progress__track">
+                <div
+                  className="ws-upload-progress__bar"
+                  style={{ width: `${uploadProgress}%` }}
+                />
+              </div>
+            </div>
+          )}
         </form>
       )}
 
@@ -265,9 +339,9 @@ export function ProjectDocumentsWidget({
           <p>Run the Phase 4 SQL migration to enable private project document storage.</p>
         </div>
       ) : loading ? (
-        <div className="dash-loading-card" role="status">
-          <Loader2 size={20} className="spin-icon" aria-hidden="true" />
-          <span>Loading private documents...</span>
+        <div className="clarify-skeleton-list" role="status" aria-label="Loading private documents">
+          <div className="clarify-skeleton-row" />
+          <div className="clarify-skeleton-row" />
         </div>
       ) : docs.length === 0 ? (
         <div className="dash-empty-box">
@@ -276,34 +350,50 @@ export function ProjectDocumentsWidget({
           <p>Uploaded requirement specifications and supporting files stay private to this project.</p>
         </div>
       ) : (
-        <div className="ws-doc-list">
-          {docs.map((doc) => (
-            <div key={doc.id} className="ws-doc-row">
-              <div className="ws-doc-row__info">
-                <span className="ws-doc-row__icon" aria-hidden="true">
-                  <FileText size={18} />
-                </span>
-                <div className="ws-doc-row__meta">
-                  <strong>{doc.file_name}</strong>
-                  <small>
-                    {doc.category} • {formatBytes(doc.file_size)} • By {doc.uploaded_by_username} (
-                    {doc.uploader_role}) • {formatIst(doc.created_at)}
-                  </small>
-                  {doc.description && <small>{doc.description}</small>}
+        <>
+          <div className="ws-doc-list">
+            {docs.map((doc) => (
+              <div key={doc.id} className="ws-doc-row">
+                <div className="ws-doc-row__info">
+                  <span className="ws-doc-row__icon" aria-hidden="true">
+                    <FileText size={18} />
+                  </span>
+                  <div className="ws-doc-row__meta">
+                    <strong>{doc.file_name}</strong>
+                    <small>
+                      {doc.category} • {formatBytes(doc.file_size)} • By {doc.uploaded_by_username} (
+                      {doc.uploader_role}) • {formatIst(doc.created_at)}
+                    </small>
+                    {doc.description && <small>{doc.description}</small>}
+                  </div>
                 </div>
+                <button
+                  type="button"
+                  className="btn-bubble btn-bubble--outline dev-card-btn"
+                  onClick={() => handleDownload(doc.id)}
+                  disabled={downloadingId === doc.id}
+                >
+                  <Download size={14} aria-hidden="true" />
+                  <span>{downloadingId === doc.id ? 'Signing...' : 'Download'}</span>
+                </button>
               </div>
+            ))}
+          </div>
+          {docsHasMore && (
+            <div style={{ display: 'flex', justifyContent: 'center', marginTop: 8 }}>
               <button
                 type="button"
                 className="btn-bubble btn-bubble--outline dev-card-btn"
-                onClick={() => handleDownload(doc.id)}
-                disabled={downloadingId === doc.id}
+                onClick={() => loadDocumentsPage({ offset: docs.length, append: true })}
+                disabled={loadingMoreDocs}
               >
-                <Download size={14} aria-hidden="true" />
-                <span>{downloadingId === doc.id ? 'Signing...' : 'Download'}</span>
+                {loadingMoreDocs
+                  ? 'Loading...'
+                  : `Load More Documents (${docs.length} of ${docsTotal})`}
               </button>
             </div>
-          ))}
-        </div>
+          )}
+        </>
       )}
     </div>
   )
@@ -804,7 +894,10 @@ export function MessagesSection({ accessToken, role, lockedProject = null, onUpd
   const [body, setBody] = useState('')
   const [file, setFile] = useState(null)
   const [sending, setSending] = useState(false)
+  const [uploadProgress, setUploadProgress] = useState(null)
   const [downloadingId, setDownloadingId] = useState('')
+  const msgFileInputRef = useRef(null)
+  const sendLockRef = useRef(false)
 
   const effectiveProjectId = lockedProject?.id || selectedId
 
@@ -835,21 +928,31 @@ export function MessagesSection({ accessToken, role, lockedProject = null, onUpd
 
   const handleSend = async (e) => {
     e.preventDefault()
-    if (!effectiveProjectId || sending || (!body.trim() && !file)) return
+    if (!effectiveProjectId || sending || sendLockRef.current || (!body.trim() && !file)) return
+    sendLockRef.current = true
     triggerBurst(e)
     setSending(true)
+    if (file) setUploadProgress(0)
     setErrorMsg('')
     try {
-      await authApi.sendMessage(accessToken, effectiveProjectId, { body: body.trim(), file })
+      await authApi.sendMessage(
+        accessToken,
+        effectiveProjectId,
+        { body: body.trim(), file },
+        file ? (pct) => setUploadProgress(pct) : undefined,
+      )
       setBody('')
       setFile(null)
+      if (msgFileInputRef.current) msgFileInputRef.current.value = ''
       const res = await authApi.listMessages(accessToken, effectiveProjectId)
       setMessages(res.messages || [])
       onUpdated?.()
     } catch (err) {
       setErrorMsg(err?.message || 'Unable to send message.')
     } finally {
+      sendLockRef.current = false
       setSending(false)
+      setUploadProgress(null)
     }
   }
 
@@ -1046,6 +1149,7 @@ export function MessagesSection({ accessToken, role, lockedProject = null, onUpd
                   />
                   Attach PDF/Doc/Image (max 10 MB):{' '}
                   <input
+                    ref={msgFileInputRef}
                     type="file"
                     accept=".pdf,.docx,.txt,.md,.png,.jpg,.jpeg,.webp"
                     onChange={(e) => setFile(e.target.files?.[0] || null)}
@@ -1062,6 +1166,20 @@ export function MessagesSection({ accessToken, role, lockedProject = null, onUpd
                   <span>{sending ? 'Sending...' : 'Send Message'}</span>
                 </button>
               </div>
+              {uploadProgress !== null && (
+                <div className="ws-upload-progress" role="status" aria-live="polite">
+                  <div className="ws-upload-progress__meta">
+                    <span>Uploading chat attachment...</span>
+                    <strong>{uploadProgress}%</strong>
+                  </div>
+                  <div className="ws-upload-progress__track">
+                    <div
+                      className="ws-upload-progress__bar"
+                      style={{ width: `${uploadProgress}%` }}
+                    />
+                  </div>
+                </div>
+              )}
             </form>
           ) : (
             <div className="proj-planned-strip">
@@ -1676,6 +1794,12 @@ export function SharedWorkspaceModal({ accessToken, role, projectId, onClose, on
                       </p>
                     </div>
                   </div>
+                  {role === 'developer' && project.client_profile && (
+                    <ClientProfileInfoBlock
+                      clientProfile={project.client_profile}
+                      heading="Client Contact & Profile Information"
+                    />
+                  )}
                   <div className="proj-planned-strip">
                     <span>
                       <strong>AI Requirement Analysis:</strong>{' '}

@@ -6,6 +6,7 @@ from routes.ai_analysis import ai_bp
 from routes.auth import auth_bp
 from routes.dashboard import dashboard_bp
 from routes.developers import developers_bp
+from routes.email_settings import email_settings_bp
 from routes.projects import projects_bp
 from routes.workspace import workspace_bp
 
@@ -13,7 +14,7 @@ from routes.workspace import workspace_bp
 def create_app() -> Flask:
     app = Flask(__name__)
 
-    allowed_origins = [Config.FRONTEND_URL]
+    allowed_origins = Config.allowed_cors_origins()
     CORS(
         app,
         resources={r"/api/*": {"origins": allowed_origins}},
@@ -23,6 +24,7 @@ def create_app() -> Flask:
     )
 
     app.register_blueprint(auth_bp)
+    app.register_blueprint(email_settings_bp)
     app.register_blueprint(dashboard_bp)
     app.register_blueprint(developers_bp)
     app.register_blueprint(projects_bp)
@@ -65,4 +67,4 @@ if __name__ == "__main__":
         recover_stale_ai_runs(create_admin_client(), mark_interrupted=True)
     except Exception:
         pass
-    app.run(host="127.0.0.1", port=Config.PORT, debug=Config.DEBUG)
+    app.run(host=Config.HOST, port=Config.PORT, debug=Config.DEBUG)

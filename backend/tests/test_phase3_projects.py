@@ -56,6 +56,10 @@ class FakePhase3Query:
         self._filters.append(("eq", col, val))
         return self
 
+    def neq(self, col, val):
+        self._filters.append(("neq", col, val))
+        return self
+
     def ilike(self, col, val):
         self._filters.append(("ilike", col, val))
         return self
@@ -81,6 +85,8 @@ class FakePhase3Query:
         for op, col, val in self._filters:
             rv = row.get(col)
             if op == "eq" and rv != val:
+                return False
+            if op == "neq" and rv == val:
                 return False
             if op == "ilike" and (rv is None or str(rv).lower() != str(val).lower()):
                 return False

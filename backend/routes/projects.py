@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 import re
+from urllib.parse import urlparse
 import uuid
 from zoneinfo import ZoneInfo
 
@@ -10,18 +11,30 @@ from config import Config, ConfigError
 from email_service import (
     EmailSendError,
     dispatch_email_async,
+    send_developer_cancelled_project_email,
+    send_developer_completed_project_email,
+    send_developer_started_project_email,
     send_invitation_accepted_email,
     send_invitation_declined_email,
     send_project_invitation_email,
 )
+from preferences_service import developer_accepts_invitations, should_deliver_notification
 from rate_limit import rate_limit
 from routes.auth import require_role, require_verified_session
+from routes.developers import (
+    _build_public_developer_view,
+    _developer_lifecycle_stats_map,
+    _fetch_developer_bundle,
+)
 from supabase_client import create_admin_client
 
 projects_bp = Blueprint("projects", __name__, url_prefix="/api")
 _REAL_SEND_INVITE_EMAIL = send_project_invitation_email
 _REAL_SEND_ACCEPT_EMAIL = send_invitation_accepted_email
 _REAL_SEND_DECLINE_EMAIL = send_invitation_declined_email
+_REAL_SEND_DEV_STARTED_EMAIL = send_developer_started_project_email
+_REAL_SEND_DEV_COMPLETED_EMAIL = send_developer_completed_project_email
+_REAL_SEND_DEV_CANCELLED_EMAIL = send_developer_cancelled_project_email
 
 ALLOWED_PROJECT_STATUSES = {"DRAFT", "ACTIVE", "COMPLETED", "CANCELLED"}
 ALLOWED_INVITATION_STATUSES = {"PENDING", "ACCEPTED", "DECLINED", "EXPIRED"}
@@ -74,8 +87,10 @@ def _is_missing_schema_error(exc: Exception) -> bool:
     msg = str(exc)
     markers = (
         "PGRST205",
+        "PGRST204",
         "PGRST202",
         "42P01",
+        "42703",
         "42883",
         "Could not find the table",
         "Could not find the function",
@@ -83,6 +98,77 @@ def _is_missing_schema_error(exc: Exception) -> bool:
         "schema cache",
     )
     return any(marker in msg for marker in markers)
+
+
+def _is_missing_column_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return (
+        "pgrst204" in msg
+        or "42703" in msg
+        or ("column" in msg and ("does not exist" in msg or "could not find" in msg))
+    )
+
+
+CLIENT_PROFILE_DETAIL_COLS = (
+    "id, username, email, role, created_at, updated_at, full_name, phone_number, "
+    "residential_address, background_occupation, background_other_details, "
+    "instagram_url, linkedin_url, github_url, portfolio_url, youtube_url"
+)
+
+
+def serialize_client_profile(row: dict | None, *, include_sensitive_contact: bool = True) -> dict | None:
+    if not row:
+        return None
+    base = {
+        "id": str(row.get("id") or ""),
+        "username": row.get("username") or "Client",
+    }
+    if not include_sensitive_contact:
+        return base
+    return {
+        **base,
+        "full_name": row.get("full_name") or "",
+        "email": row.get("email") or "",
+        "phone_number": row.get("phone_number") or "",
+        "background_occupation": row.get("background_occupation") or "",
+        "background_other_details": row.get("background_other_details") or "",
+        "residential_address": row.get("residential_address") or "",
+        "instagram_url": row.get("instagram_url") or "",
+        "linkedin_url": row.get("linkedin_url") or "",
+        "github_url": row.get("github_url") or "",
+        "portfolio_url": row.get("portfolio_url") or "",
+        "youtube_url": row.get("youtube_url") or "",
+    }
+
+
+def _fetch_authorized_client_profiles_map(admin_client, client_ids: set[str]) -> dict[str, dict]:
+    if not client_ids:
+        return {}
+    sorted_ids = sorted(client_ids)
+    try:
+        rows = (
+            admin_client.table("profiles")
+            .select(CLIENT_PROFILE_DETAIL_COLS)
+            .in_("id", sorted_ids)
+            .execute()
+            .data
+            or []
+        )
+    except Exception as exc:
+        if not _is_missing_column_error(exc):
+            raise
+        rows = (
+            admin_client.table("profiles")
+            .select("id, username, email, role, created_at")
+            .in_("id", sorted_ids)
+            .execute()
+            .data
+            or []
+        )
+    return {
+        str(r["id"]): serialize_client_profile(r, include_sensitive_contact=True)
+        for r in rows
+    }
 
 
 def create_notification(
@@ -95,10 +181,14 @@ def create_notification(
     body: str,
     target_tab: str,
 ) -> None:
-    """Create an in-app notification row cleanly without failing caller mutations."""
+    """Create an in-app notification row cleanly while respecting user notification preferences."""
     if not user_id:
         return
     try:
+        if not should_deliver_notification(
+            admin_client, str(user_id), event_type=event_type, channel="in_app"
+        ):
+            return
         admin_client.table("notifications").insert(
             {
                 "user_id": str(user_id),
@@ -143,6 +233,9 @@ def _rpc_http_status(code: str | None) -> int:
         "ALREADY_REQUESTED": 409,
         "LOCKED_STATUS": 409,
         "NO_COMPLETION_REQUEST": 409,
+        "ALREADY_STARTED": 409,
+        "VALIDATION_ERROR": 400,
+        "INVALID_ACTION": 400,
         "CONFLICT": 409,
     }
     return mapping.get(code or "", 400)
@@ -277,10 +370,68 @@ def _fetch_usernames_map(admin_client, user_ids: set[str]) -> dict[str, dict]:
     }
 
 
-def _enrich_projects(admin_client, project_rows: list[dict], *, include_history: bool = True) -> list[dict]:
+def _fetch_client_profiles_safe(admin_client, client_ids: set[str]) -> dict[str, dict]:
+    try:
+        return _fetch_authorized_client_profiles_map(admin_client, client_ids)
+    except Exception:
+        return {}
+
+
+_PROJECT_LIST_COLS_BASE = (
+    "id, client_id, title, description, category, objectives, expected_features, "
+    "target_audience, optional_technologies, optional_budget, expected_completion_date, "
+    "status, completion_requested_by, completion_requested_at, completion_request_note, "
+    "completed_by, completed_at, cancelled_at, created_at, updated_at"
+)
+_PROJECT_LIST_COLS = (
+    f"{_PROJECT_LIST_COLS_BASE}, developer_started_at, developer_started_by, "
+    "deployment_url, developer_completion_summary, cancellation_reason, cancelled_by"
+)
+
+
+def _select_projects_query(admin_client, *, eq_col: str | None = None, eq_val: str | None = None, in_ids: list[str] | None = None) -> list[dict]:
+    """Select project rows with Phase 11 lifecycle columns, falling back cleanly if migration pending."""
+    for cols in (_PROJECT_LIST_COLS, _PROJECT_LIST_COLS_BASE):
+        try:
+            q = admin_client.table("projects").select(cols)
+            if eq_col and eq_val is not None:
+                q = q.eq(eq_col, eq_val)
+            if in_ids is not None:
+                q = q.in_("id", in_ids)
+            return q.order("updated_at", desc=True).execute().data or []
+        except Exception as exc:
+            if cols == _PROJECT_LIST_COLS and _is_missing_column_error(exc):
+                continue
+            raise
+    return []
+
+
+def _validate_deployment_url(raw_url: object) -> tuple[str | None, str | None]:
+    url = str(raw_url or "").strip()
+    if not url:
+        return None, "Live deployment URL is required to mark the project Completed."
+    if len(url) > 500:
+        return None, "Deployment URL must be 500 characters or fewer."
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc or (
+        "." not in parsed.netloc and "localhost" not in parsed.netloc.lower()
+    ):
+        return None, "Please enter a valid live deployment URL starting with http:// or https://."
+    return url, None
+
+
+def _enrich_projects(
+    admin_client,
+    project_rows: list[dict],
+    *,
+    include_history: bool = True,
+    include_client_profile: bool | None = None,
+) -> list[dict]:
     if not project_rows:
         return []
     project_ids = [str(p["id"]) for p in project_rows]
+    if include_client_profile is None:
+        include_client_profile = include_history
 
     def q_members():
         return (
@@ -317,13 +468,21 @@ def _enrich_projects(admin_client, project_rows: list[dict], *, include_history:
             or []
         )
 
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    client_ids = {str(p["client_id"]) for p in project_rows if p.get("client_id")} if include_client_profile else set()
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
         f_mem = pool.submit(q_members)
         f_inv = pool.submit(q_pending_invites)
         f_hist = pool.submit(q_history)
+        f_cprof = (
+            pool.submit(_fetch_client_profiles_safe, admin_client, client_ids)
+            if client_ids
+            else None
+        )
         members = f_mem.result()
         invitations = f_inv.result()
         history_rows = f_hist.result()
+        client_profile_map = f_cprof.result() if f_cprof is not None else {}
 
     member_by_proj = {str(m["project_id"]): m for m in members}
     pending_count_by_proj: dict[str, int] = {}
@@ -394,8 +553,14 @@ def _enrich_projects(admin_client, project_rows: list[dict], *, include_history:
                 "expected_completion_date": p.get("expected_completion_date"),
                 "status": p.get("status"),
                 "client": {"id": client_info["id"], "username": client_info["username"]},
+                "client_profile": client_profile_map.get(str(p["client_id"])) if include_client_profile else None,
                 "assigned_developer": assigned_dev,
                 "pending_invitations_count": pending_count_by_proj.get(pid, 0),
+                "is_developer_started": bool(p.get("developer_started_at")),
+                "developer_started_at": p.get("developer_started_at"),
+                "deployment_url": p.get("deployment_url") or "",
+                "developer_completion_summary": p.get("developer_completion_summary") or "",
+                "cancellation_reason": p.get("cancellation_reason") or "",
                 "completion_requested": bool(p.get("completion_requested_at")),
                 "completion_requested_at": p.get("completion_requested_at"),
                 "completion_request_note": p.get("completion_request_note") or "",
@@ -434,45 +599,41 @@ def list_projects():
 
     try:
         admin_client = create_admin_client()
-        expire_overdue_invitations(
-            admin_client,
-            client_id=user_id if role == "client" else None,
-            developer_id=user_id if role == "developer" else None,
-        )
-
-        if role == "client":
-            raw_projects = (
-                admin_client.table("projects")
-                .select("*")
-                .eq("client_id", user_id)
-                .order("updated_at", desc=True)
-                .execute()
-                .data
-                or []
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_exp = pool.submit(
+                expire_overdue_invitations,
+                admin_client,
+                client_id=user_id if role == "client" else None,
+                developer_id=user_id if role == "developer" else None,
             )
-        else:
-            # Developers MUST ONLY see projects they actually accepted (never drafts or unaccepted invitations)
-            member_rows = (
-                admin_client.table("project_members")
-                .select("project_id")
-                .eq("developer_id", user_id)
-                .execute()
-                .data
-                or []
-            )
-            accepted_ids = [str(m["project_id"]) for m in member_rows]
-            if not accepted_ids:
-                raw_projects = []
+            if role == "client":
+                f_raw = pool.submit(
+                    _select_projects_query,
+                    admin_client,
+                    eq_col="client_id",
+                    eq_val=user_id,
+                )
             else:
-                all_accepted = (
-                    admin_client.table("projects")
-                    .select("*")
-                    .in_("id", accepted_ids)
-                    .order("updated_at", desc=True)
+                f_raw = pool.submit(
+                    lambda: admin_client.table("project_members")
+                    .select("project_id")
+                    .eq("developer_id", user_id)
                     .execute()
                     .data
                     or []
                 )
+            f_exp.result()
+            first_result = f_raw.result()
+
+        if role == "client":
+            raw_projects = first_result
+        else:
+            # Developers MUST ONLY see projects they actually accepted (never drafts or unaccepted invitations)
+            accepted_ids = [str(m["project_id"]) for m in first_result]
+            if not accepted_ids:
+                raw_projects = []
+            else:
+                all_accepted = _select_projects_query(admin_client, in_ids=accepted_ids)
                 raw_projects = [p for p in all_accepted if p.get("status") != "DRAFT"]
 
         enriched = _enrich_projects(admin_client, raw_projects)
@@ -946,6 +1107,16 @@ def invite_developer_to_project(project_id: str):
                 400,
             )
 
+        if not developer_accepts_invitations(admin_client, developer_id):
+            return (
+                jsonify(
+                    {
+                        "error": "This developer has disabled new project invitations in Privacy Preferences."
+                    }
+                ),
+                400,
+            )
+
         existing_pending = (
             admin_client.table("project_invitations")
             .select("id")
@@ -1034,7 +1205,9 @@ def invite_developer_to_project(project_id: str):
 
     email_sent = True
     email_warning = None
-    if dev_user.get("email"):
+    if dev_user.get("email") and should_deliver_notification(
+        admin_client, developer_id, event_type="INVITATION_SENT", channel="email"
+    ):
         mail_kwargs = {
             "to_email": dev_user["email"],
             "developer_username": dev_user["username"],
@@ -1052,6 +1225,8 @@ def invite_developer_to_project(project_id: str):
             except (EmailSendError, Exception):
                 email_sent = False
                 email_warning = "Invitation saved, but the notification email could not be delivered."
+    elif dev_user.get("email"):
+        email_sent = False
 
     return (
         jsonify(
@@ -1144,10 +1319,21 @@ def list_invitations():
         assigned_proj_ids = {str(m["project_id"]) for m in member_rows}
 
         user_ids: set[str] = set()
+        authorized_client_ids: set[str] = set()
         for inv in raw_invites:
-            user_ids.add(str(inv["client_id"]))
+            cid = str(inv["client_id"])
+            user_ids.add(cid)
             user_ids.add(str(inv["developer_id"]))
+            pid = str(inv["project_id"])
+            if inv.get("status") in {"PENDING", "ACCEPTED"} or (role == "client" and cid == user_id):
+                authorized_client_ids.add(cid)
+
         user_map = _fetch_usernames_map(admin_client, user_ids)
+        client_profile_map = (
+            _fetch_authorized_client_profiles_map(admin_client, authorized_client_ids)
+            if authorized_client_ids
+            else {}
+        )
 
         enriched: list[dict] = []
         for inv in raw_invites:
@@ -1161,6 +1347,9 @@ def list_invitations():
                 "id": str(inv["developer_id"]),
                 "username": "Developer",
             }
+            can_see_client_profile = inv.get("status") in {"PENDING", "ACCEPTED"} or (
+                role == "client" and str(inv["client_id"]) == user_id
+            )
             enriched.append(
                 {
                     "id": str(inv["id"]),
@@ -1172,6 +1361,11 @@ def list_invitations():
                     "created_at": inv.get("created_at"),
                     "updated_at": inv.get("updated_at"),
                     "client": {"id": client_info["id"], "username": client_info["username"]},
+                    "client_profile": (
+                        client_profile_map.get(str(inv["client_id"]))
+                        if can_see_client_profile
+                        else None
+                    ),
                     "developer": {"id": dev_info["id"], "username": dev_info["username"]},
                     "project": {
                         "id": pid,
@@ -1287,7 +1481,13 @@ def accept_invitation(invitation_id: str):
 
     email_sent = True
     email_warning = None
-    if client_rows and client_rows[0].get("email"):
+    if (
+        client_rows
+        and client_rows[0].get("email")
+        and should_deliver_notification(
+            admin_client, client_id, event_type="INVITATION_ACCEPTED", channel="email"
+        )
+    ):
         mail_kwargs = {
             "to_email": client_rows[0]["email"],
             "client_username": client_rows[0]["username"],
@@ -1302,6 +1502,8 @@ def accept_invitation(invitation_id: str):
             except (EmailSendError, Exception):
                 email_sent = False
                 email_warning = "Invitation accepted, but notification email to the client could not be sent."
+    else:
+        email_sent = False
 
     return (
         jsonify(
@@ -1315,6 +1517,373 @@ def accept_invitation(invitation_id: str):
         ),
         200,
     )
+
+
+@projects_bp.get("/projects/<project_id>/client-profile")
+@rate_limit(max_requests=45, window_seconds=60, scope="get_project_client_profile")
+@require_verified_session
+def get_authorized_project_client_profile(project_id: str):
+    """
+    Strictly return client contact/social profile ONLY to the owning client or a developer
+    who holds an active/accepted invitation or project membership on this exact project.
+    """
+    if not _is_valid_uuid(project_id):
+        return jsonify({"error": "Invalid project ID."}), 400
+
+    ctx = g.auth_context
+    role = ctx["role"]
+    user_id = str(ctx["profile"]["id"])
+    pid = project_id.strip()
+
+    try:
+        admin_client = create_admin_client()
+        proj_rows = (
+            admin_client.table("projects")
+            .select("id, client_id, status")
+            .eq("id", pid)
+            .limit(1)
+            .execute()
+            .data
+            or []
+        )
+        if not proj_rows:
+            return jsonify({"error": "Project not found."}), 404
+
+        proj = proj_rows[0]
+        client_id = str(proj["client_id"])
+
+        authorized = False
+        if role == "client" and client_id == user_id:
+            authorized = True
+        elif role == "developer" and proj.get("status") != "DRAFT":
+            expire_overdue_invitations(admin_client, project_id=pid)
+            member_rows = (
+                admin_client.table("project_members")
+                .select("id")
+                .eq("project_id", pid)
+                .eq("developer_id", user_id)
+                .limit(1)
+                .execute()
+                .data
+                or []
+            )
+            if member_rows:
+                authorized = True
+            else:
+                inv_rows = (
+                    admin_client.table("project_invitations")
+                    .select("id, status, expires_at")
+                    .eq("project_id", pid)
+                    .eq("developer_id", user_id)
+                    .in_("status", ["PENDING", "ACCEPTED"])
+                    .limit(1)
+                    .execute()
+                    .data
+                    or []
+                )
+                if inv_rows:
+                    authorized = True
+
+        if not authorized:
+            return jsonify({"error": "You are not authorized to view this client profile."}), 403
+
+        profiles_map = _fetch_authorized_client_profiles_map(admin_client, {client_id})
+        client_profile = profiles_map.get(client_id)
+        if not client_profile:
+            return jsonify({"error": "Client profile not found."}), 404
+
+        return jsonify({"project_id": pid, "client_profile": client_profile}), 200
+    except ConfigError as exc:
+        return jsonify({"error": str(exc)}), 503
+    except Exception as exc:
+        if _is_missing_schema_error(exc):
+            return _schema_missing_response()
+        return jsonify({"error": "Unable to retrieve authorized client profile right now."}), 500
+
+
+@projects_bp.post("/projects/<project_id>/developer-status")
+@rate_limit(max_requests=20, window_seconds=60, scope="developer_lifecycle_status")
+@require_role("developer")
+def developer_update_project_status(project_id: str):
+    """
+    Allow ONLY the assigned developer on this project to update lifecycle status:
+      - ACTIVE: mark developer work officially started (prevents duplicate start/emails)
+      - COMPLETED: mark completed with summary + validated live deployment URL
+      - CANCELLED: mark cancelled with mandatory cancellation reason
+    """
+    if not _is_valid_uuid(project_id):
+        return jsonify({"error": "Invalid project ID."}), 400
+
+    ctx = g.auth_context
+    dev_profile = ctx["profile"]
+    developer_id = str(dev_profile["id"])
+    developer_username = dev_profile["username"]
+    data = _json_body()
+    action = str(data.get("action") or data.get("status") or "").strip().upper()
+
+    if action not in {"ACTIVE", "COMPLETED", "CANCELLED"}:
+        return jsonify({"error": "Status action must be ACTIVE, COMPLETED, or CANCELLED."}), 400
+
+    clean_url = ""
+    clean_summary = ""
+    clean_reason = ""
+
+    if action == "COMPLETED":
+        clean_url, url_err = _validate_deployment_url(data.get("deployment_url"))
+        if url_err:
+            return jsonify({"error": url_err}), 400
+        clean_summary = str(data.get("completion_summary") or data.get("note") or "").strip()
+        if len(clean_summary) < 10 or len(clean_summary) > 1500:
+            return (
+                jsonify(
+                    {
+                        "error": "Please enter a completion message/summary (10 to 1,500 characters)."
+                    }
+                ),
+                400,
+            )
+    elif action == "CANCELLED":
+        clean_reason = str(data.get("cancellation_reason") or data.get("reason") or "").strip()
+        if len(clean_reason) < 10 or len(clean_reason) > 1000:
+            return (
+                jsonify(
+                    {
+                        "error": "Please enter a specific cancellation reason (10 to 1,000 characters)."
+                    }
+                ),
+                400,
+            )
+
+    try:
+        admin_client = create_admin_client()
+        rpc_res = admin_client.rpc(
+            "developer_update_project_lifecycle",
+            {
+                "p_project_id": project_id.strip(),
+                "p_developer_id": developer_id,
+                "p_action": action,
+                "p_deployment_url": clean_url or "",
+                "p_completion_summary": clean_summary,
+                "p_cancellation_reason": clean_reason,
+            },
+        ).execute()
+        payload = getattr(rpc_res, "data", None) or {}
+        if not payload.get("ok"):
+            return jsonify(
+                {"error": payload.get("error") or "Unable to update project status."}
+            ), _rpc_http_status(payload.get("code"))
+
+        proj_row = payload["project"]
+        enriched = _enrich_projects(admin_client, [proj_row])[0]
+        client_id = str(proj_row["client_id"])
+        project_title = proj_row.get("title") or "ClarifyAI Project"
+
+        if action == "ACTIVE":
+            event_type = "PROJECT_WORK_STARTED"
+            notif_title = f"Developer started work: {project_title}"
+            notif_body = f"{developer_username} marked {project_title} Active and began working."
+            success_msg = "Project marked Active. Client notified via email."
+        elif action == "COMPLETED":
+            event_type = "PROJECT_COMPLETED"
+            notif_title = f"Project Completed: {project_title}"
+            notif_body = f"{developer_username} completed {project_title}. Live link saved in Project Details."
+            success_msg = "Project marked Completed! Live deployment URL saved and client notified."
+        else:
+            event_type = "PROJECT_CANCELLED"
+            notif_title = f"Project Cancelled: {project_title}"
+            notif_body = f"{developer_username} cancelled {project_title}. Reason: {clean_reason[:220]}"
+            success_msg = "Project marked Cancelled and client notified."
+
+        client_rows = (
+            admin_client.table("profiles")
+            .select("id, username, email")
+            .eq("id", client_id)
+            .limit(1)
+            .execute()
+            .data
+            or []
+        )
+        create_notification(
+            admin_client,
+            user_id=client_id,
+            project_id=enriched["id"],
+            event_type=event_type,
+            title=notif_title,
+            body=notif_body,
+            target_tab="my-projects",
+        )
+    except ConfigError as exc:
+        return jsonify({"error": str(exc)}), 503
+    except Exception as exc:
+        if _is_missing_schema_error(exc):
+            return (
+                jsonify(
+                    {
+                        "error": "Phase 11 lifecycle SQL migration (phase11_project_lifecycle_migration.sql) must be run in Supabase SQL Editor first.",
+                        "code": "SCHEMA_MISSING",
+                    }
+                ),
+                503,
+            )
+        return jsonify({"error": "Unable to update project lifecycle status right now."}), 500
+
+    email_sent = True
+    email_warning = None
+    if (
+        client_rows
+        and client_rows[0].get("email")
+        and should_deliver_notification(
+            admin_client, client_id, event_type=event_type, channel="email"
+        )
+    ):
+        client_email = client_rows[0]["email"]
+        client_username = client_rows[0]["username"]
+        if action == "ACTIVE":
+            mail_fn = send_developer_started_project_email
+            real_fn = _REAL_SEND_DEV_STARTED_EMAIL
+            mail_kwargs = {
+                "to_email": client_email,
+                "client_username": client_username,
+                "developer_username": developer_username,
+                "project_title": project_title,
+            }
+        elif action == "COMPLETED":
+            mail_fn = send_developer_completed_project_email
+            real_fn = _REAL_SEND_DEV_COMPLETED_EMAIL
+            mail_kwargs = {
+                "to_email": client_email,
+                "client_username": client_username,
+                "developer_username": developer_username,
+                "project_title": project_title,
+                "deployment_url": clean_url,
+                "completion_summary": clean_summary,
+            }
+        else:
+            mail_fn = send_developer_cancelled_project_email
+            real_fn = _REAL_SEND_DEV_CANCELLED_EMAIL
+            mail_kwargs = {
+                "to_email": client_email,
+                "client_username": client_username,
+                "developer_username": developer_username,
+                "project_title": project_title,
+                "cancellation_reason": clean_reason,
+            }
+
+        if mail_fn is real_fn:
+            dispatch_email_async(mail_fn, **mail_kwargs)
+        else:
+            try:
+                mail_fn(**mail_kwargs)
+            except (EmailSendError, Exception):
+                email_sent = False
+                email_warning = "Project status updated, but the notification email could not be sent."
+    else:
+        email_sent = False
+
+    return (
+        jsonify(
+            {
+                "message": success_msg,
+                "project": enriched,
+                "email_sent": email_sent,
+                "warning": email_warning,
+            }
+        ),
+        200,
+    )
+
+
+@projects_bp.get("/projects/<project_id>/assigned-developer")
+@rate_limit(max_requests=45, window_seconds=60, scope="client_view_assigned_developer")
+@require_role("client")
+def get_project_assigned_developer(project_id: str):
+    """
+    Allow ONLY the client owning this project to view their assigned developer's
+    visibility-authorized public profile + dynamic lifecycle counts (without exposing private data).
+    """
+    if not _is_valid_uuid(project_id):
+        return jsonify({"error": "Invalid project ID."}), 400
+
+    ctx = g.auth_context
+    client_id = str(ctx["profile"]["id"])
+    pid = project_id.strip()
+
+    try:
+        admin_client = create_admin_client()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_proj = pool.submit(
+                lambda: admin_client.table("projects")
+                .select("id, client_id, title, status")
+                .eq("id", pid)
+                .limit(1)
+                .execute()
+                .data
+                or []
+            )
+            f_mem = pool.submit(
+                lambda: admin_client.table("project_members")
+                .select("project_id, developer_id, joined_at")
+                .eq("project_id", pid)
+                .limit(1)
+                .execute()
+                .data
+                or []
+            )
+            proj_rows = f_proj.result()
+            member_rows = f_mem.result()
+
+        if not proj_rows:
+            return jsonify({"error": "Project not found."}), 404
+        proj = proj_rows[0]
+        if str(proj["client_id"]) != client_id:
+            return jsonify({"error": "You are not authorized to view this project's developer profile."}), 403
+        if not member_rows:
+            return jsonify({"error": "No developer has been assigned to this project yet."}), 404
+
+        dev_id = str(member_rows[0]["developer_id"])
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            f_user = pool.submit(
+                lambda: admin_client.table("profiles")
+                .select("id, username")
+                .eq("id", dev_id)
+                .eq("role", "developer")
+                .limit(1)
+                .execute()
+                .data
+                or []
+            )
+            f_bundle = pool.submit(_fetch_developer_bundle, admin_client, [dev_id])
+            f_stats = pool.submit(_developer_lifecycle_stats_map, admin_client, [dev_id])
+            dev_users = f_user.result()
+            bundle = f_bundle.result()
+            stats_map = f_stats.result()
+
+        if not dev_users:
+            return jsonify({"error": "Assigned developer account was not found."}), 404
+
+        dev_data = bundle.get(dev_id) or {}
+        dev_stats = stats_map.get(dev_id) or {
+            "completed_projects": 0,
+            "pending_projects": 0,
+            "active_projects": 0,
+        }
+        public_dev = _build_public_developer_view(
+            admin_client,
+            dev_users[0],
+            dev_data,
+            include_full=True,
+            stats_override=dev_stats,
+            include_lifecycle_stats=True,
+        )
+        public_dev["joined_at"] = member_rows[0].get("joined_at")
+
+        return jsonify({"project_id": pid, "developer": public_dev}), 200
+    except ConfigError as exc:
+        return jsonify({"error": str(exc)}), 503
+    except Exception as exc:
+        if _is_missing_schema_error(exc):
+            return _schema_missing_response()
+        return jsonify({"error": "Unable to retrieve assigned developer profile right now."}), 500
 
 
 @projects_bp.post("/invitations/<invitation_id>/decline")
@@ -1418,7 +1987,13 @@ def decline_invitation(invitation_id: str):
 
     email_sent = True
     email_warning = None
-    if client_rows and client_rows[0].get("email"):
+    if (
+        client_rows
+        and client_rows[0].get("email")
+        and should_deliver_notification(
+            admin_client, str(inv["client_id"]), event_type="INVITATION_DECLINED", channel="email"
+        )
+    ):
         mail_kwargs = {
             "to_email": client_rows[0]["email"],
             "client_username": client_rows[0]["username"],
@@ -1433,6 +2008,8 @@ def decline_invitation(invitation_id: str):
             except (EmailSendError, Exception):
                 email_sent = False
                 email_warning = "Invitation declined, but notification email to the client could not be sent."
+    else:
+        email_sent = False
 
     return (
         jsonify(

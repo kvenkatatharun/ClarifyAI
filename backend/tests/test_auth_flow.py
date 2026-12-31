@@ -480,7 +480,7 @@ class AuthFlowTestCase(unittest.TestCase):
         self.assertEqual(c_ok.status_code, 200)
         self.assertEqual(c_ok.get_json()["role"], "client")
         self.assertIn(c_ok.get_json()["ai_analysis"]["status"], {"Ready", "Unconfigured"})
-        self.assertEqual(c_ok.get_json()["security"]["change_password_status"], "Planned")
+        self.assertEqual(c_ok.get_json()["security"]["change_password_status"], "Active")
 
         c_forbidden = self.client.get("/api/developer/dashboard", headers={"Authorization": f"Bearer {client_jwt}"})
         self.assertEqual(c_forbidden.status_code, 403)

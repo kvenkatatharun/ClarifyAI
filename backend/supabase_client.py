@@ -1,10 +1,22 @@
 import threading
 from typing import Any
+import httpx
 from supabase import Client, ClientOptions, create_client
 from config import Config
 
 _CLIENT_LOCK = threading.Lock()
 _CLIENT_CACHE: dict[tuple[str, str], Client] = {}
+
+
+def _build_pooled_http_client() -> httpx.Client:
+    limits = httpx.Limits(max_connections=32, max_keepalive_connections=16, keepalive_expiry=60.0)
+    transport = httpx.HTTPTransport(http2=False, retries=2, limits=limits)
+    return httpx.Client(
+        http2=False,
+        timeout=httpx.Timeout(25.0, connect=10.0),
+        limits=limits,
+        transport=transport,
+    )
 
 
 def _get_cached_client(url: str, key: str) -> Client:
@@ -19,7 +31,11 @@ def _get_cached_client(url: str, key: str) -> Client:
         client = create_client(
             url,
             key,
-            options=ClientOptions(auto_refresh_token=False, persist_session=False),
+            options=ClientOptions(
+                auto_refresh_token=False,
+                persist_session=False,
+                httpx_client=_build_pooled_http_client(),
+            ),
         )
         _CLIENT_CACHE[cache_key] = client
         return client

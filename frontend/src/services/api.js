@@ -59,6 +59,58 @@ async function request(path, { method = 'GET', body, token, isFormData = false }
   return data
 }
 
+function uploadRequest(path, { method = 'POST', body, token, onProgress } = {}) {
+  if (typeof onProgress !== 'function') {
+    return request(path, { method, body, token, isFormData: true })
+  }
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest()
+    xhr.open(method, `${API_BASE_URL}${path}`, true)
+    xhr.setRequestHeader('Accept', 'application/json')
+    if (token) {
+      xhr.setRequestHeader('Authorization', `Bearer ${token}`)
+    }
+    xhr.upload.onprogress = (evt) => {
+      if (evt.lengthComputable && evt.total > 0) {
+        onProgress(Math.min(99, Math.round((evt.loaded / evt.total) * 100)))
+      }
+    }
+    xhr.onload = () => {
+      let data
+      try {
+        data = xhr.responseText ? JSON.parse(xhr.responseText) : {}
+      } catch {
+        data = {}
+      }
+      if (xhr.status >= 200 && xhr.status < 300) {
+        onProgress(100)
+        resolve(data)
+      } else {
+        reject(
+          new ApiError(
+            data.error || 'Something went wrong. Please try again.',
+            xhr.status || 0,
+            data,
+          ),
+        )
+      }
+    }
+    xhr.onerror = () => {
+      reject(
+        new ApiError(
+          'Unable to reach the ClarifyAI server. Please verify the backend is running.',
+          0,
+          { networkError: true },
+        ),
+      )
+    }
+    xhr.onabort = () => {
+      reject(new ApiError('Upload cancelled.', 0, { aborted: true }))
+    }
+    xhr.send(body)
+  })
+}
+
 function toQueryString(params = {}) {
   const search = new URLSearchParams()
   Object.entries(params).forEach(([key, val]) => {
@@ -91,14 +143,14 @@ export const authApi = {
     request('/api/developer/profile', { method: 'PUT', body: payload, token }),
   updateDeveloperVisibility: (token, payload) =>
     request('/api/developer/profile/visibility', { method: 'PUT', body: payload, token }),
-  uploadDeveloperAvatar: (token, file) => {
+  uploadDeveloperAvatar: (token, file, onProgress) => {
     const formData = new FormData()
     formData.append('avatar', file)
-    return request('/api/developer/profile/avatar', {
+    return uploadRequest('/api/developer/profile/avatar', {
       method: 'POST',
       body: formData,
       token,
-      isFormData: true,
+      onProgress,
     })
   },
   deleteDeveloperAvatar: (token) =>
@@ -135,6 +187,17 @@ export const authApi = {
       method: 'POST',
       token,
     }),
+  developerUpdateProjectStatus: (token, projectId, payload) =>
+    request(`/api/projects/${encodeURIComponent(projectId)}/developer-status`, {
+      method: 'POST',
+      body: payload,
+      token,
+    }),
+  getProjectAssignedDeveloper: (token, projectId) =>
+    request(`/api/projects/${encodeURIComponent(projectId)}/assigned-developer`, {
+      method: 'GET',
+      token,
+    }),
   inviteDeveloper: (token, projectId, payload) =>
     request(`/api/projects/${encodeURIComponent(projectId)}/invite`, {
       method: 'POST',
@@ -157,18 +220,28 @@ export const authApi = {
   // Phase 4: Shared Workspace, Documents, Clarifications, Chat, Briefs & Notifications
   getProjectWorkspace: (token, projectId) =>
     request(`/api/projects/${encodeURIComponent(projectId)}/workspace`, { method: 'GET', token }),
-  listProjectDocuments: (token, projectId) =>
-    request(`/api/projects/${encodeURIComponent(projectId)}/documents`, { method: 'GET', token }),
-  uploadProjectDocument: (token, projectId, file, category = 'GENERAL', description = '') => {
+  listProjectDocuments: (token, projectId, params) =>
+    request(`/api/projects/${encodeURIComponent(projectId)}/documents${toQueryString(params)}`, {
+      method: 'GET',
+      token,
+    }),
+  uploadProjectDocument: (
+    token,
+    projectId,
+    file,
+    category = 'GENERAL',
+    description = '',
+    onProgress,
+  ) => {
     const formData = new FormData()
     formData.append('file', file)
     formData.append('category', category)
     formData.append('description', description)
-    return request(`/api/projects/${encodeURIComponent(projectId)}/documents`, {
+    return uploadRequest(`/api/projects/${encodeURIComponent(projectId)}/documents`, {
       method: 'POST',
       body: formData,
       token,
-      isFormData: true,
+      onProgress,
     })
   },
   getDocumentDownload: (token, projectId, docId) =>
@@ -187,18 +260,24 @@ export const authApi = {
       body: payload,
       token,
     }),
-  answerClarification: (token, projectId, clarificationId, { answer_text, file, document_id }) => {
+  answerClarification: (
+    token,
+    projectId,
+    clarificationId,
+    { answer_text, file, document_id },
+    onProgress,
+  ) => {
     if (file) {
       const formData = new FormData()
       formData.append('answer_text', answer_text)
       formData.append('document', file)
-      return request(
+      return uploadRequest(
         `/api/projects/${encodeURIComponent(projectId)}/clarifications/${encodeURIComponent(clarificationId)}/answer`,
         {
           method: 'POST',
           body: formData,
           token,
-          isFormData: true,
+          onProgress,
         },
       )
     }
@@ -221,16 +300,16 @@ export const authApi = {
       method: 'GET',
       token,
     }),
-  sendMessage: (token, projectId, { body, file }) => {
+  sendMessage: (token, projectId, { body, file }, onProgress) => {
     if (file) {
       const formData = new FormData()
       formData.append('body', body || '')
       formData.append('attachment', file)
-      return request(`/api/projects/${encodeURIComponent(projectId)}/messages`, {
+      return uploadRequest(`/api/projects/${encodeURIComponent(projectId)}/messages`, {
         method: 'POST',
         body: formData,
         token,
-        isFormData: true,
+        onProgress,
       })
     }
     return request(`/api/projects/${encodeURIComponent(projectId)}/messages`, {
@@ -254,8 +333,11 @@ export const authApi = {
     request('/api/notifications/read-all', { method: 'POST', token }),
 
   // Phase 5: Real AI Analysis, Draft Review, Approval, PDF & Final Brief Confirmation
-  getProjectAiStatus: (token, projectId) =>
-    request(`/api/projects/${encodeURIComponent(projectId)}/ai/status`, { method: 'GET', token }),
+  getProjectAiStatus: (token, projectId, { poll = false } = {}) =>
+    request(`/api/projects/${encodeURIComponent(projectId)}/ai/status${poll ? '?poll=1' : ''}`, {
+      method: 'GET',
+      token,
+    }),
   startProjectAiAnalysis: (token, projectId, runMode = 'INITIAL_ANALYSIS') =>
     request(`/api/projects/${encodeURIComponent(projectId)}/ai/analyze`, {
       method: 'POST',
@@ -302,4 +384,137 @@ export const authApi = {
       `/api/projects/${encodeURIComponent(projectId)}/briefs/versions/${encodeURIComponent(versionId)}/request-changes`,
       { method: 'POST', body: { note }, token },
     ),
+
+  // Email Services & Account Recovery
+  getEmailSettings: (token) =>
+    request('/api/account/email-settings', { method: 'GET', token }),
+  initiatePrimaryEmailChange: (token, payload) =>
+    request('/api/account/email-settings/primary/initiate', {
+      method: 'POST',
+      body: payload,
+      token,
+    }),
+  verifyPrimaryEmailChange: (token, payload) =>
+    request('/api/account/email-settings/primary/verify', {
+      method: 'POST',
+      body: payload,
+      token,
+    }),
+  resendPrimaryEmailOtp: (token, payload) =>
+    request('/api/account/email-settings/primary/resend', {
+      method: 'POST',
+      body: payload,
+      token,
+    }),
+  cancelPrimaryEmailChange: (token) =>
+    request('/api/account/email-settings/primary/cancel', {
+      method: 'POST',
+      token,
+    }),
+  initiateBackupEmail: (token, payload) =>
+    request('/api/account/email-settings/backup/initiate', {
+      method: 'POST',
+      body: payload,
+      token,
+    }),
+  verifyBackupEmail: (token, payload) =>
+    request('/api/account/email-settings/backup/verify', {
+      method: 'POST',
+      body: payload,
+      token,
+    }),
+  resendBackupEmailOtp: (token, payload) =>
+    request('/api/account/email-settings/backup/resend', {
+      method: 'POST',
+      body: payload,
+      token,
+    }),
+  removeBackupEmail: (token, payload) =>
+    request('/api/account/email-settings/backup/remove', {
+      method: 'POST',
+      body: payload,
+      token,
+    }),
+  initiateAccountRecovery: (payload) =>
+    request('/api/account/recovery/initiate', {
+      method: 'POST',
+      body: payload,
+    }),
+  resendRecoveryBackupOtp: (payload) =>
+    request('/api/account/recovery/resend-backup-otp', {
+      method: 'POST',
+      body: payload,
+    }),
+  verifyRecoveryBackupOtp: (payload) =>
+    request('/api/account/recovery/verify-backup-otp', {
+      method: 'POST',
+      body: payload,
+    }),
+  initiateRecoveryNewPrimary: (payload) =>
+    request('/api/account/recovery/new-email/initiate', {
+      method: 'POST',
+      body: payload,
+    }),
+  resendRecoveryNewPrimaryOtp: (payload) =>
+    request('/api/account/recovery/new-email/resend', {
+      method: 'POST',
+      body: payload,
+    }),
+  verifyRecoveryNewPrimary: (payload) =>
+    request('/api/account/recovery/new-email/verify', {
+      method: 'POST',
+      body: payload,
+    }),
+
+  // Phase 8: In-Dashboard Password Management, Notification & Privacy Preferences
+  changeDashboardPassword: (token, payload) =>
+    request('/api/account/password/change', {
+      method: 'POST',
+      body: payload,
+      token,
+    }),
+  forgotDashboardPassword: (token) =>
+    request('/api/account/password/forgot', {
+      method: 'POST',
+      body: {},
+      token,
+    }),
+  getAccountPreferences: (token) =>
+    request('/api/account/preferences', {
+      method: 'GET',
+      token,
+    }),
+  saveNotificationPreferences: (token, payload) =>
+    request('/api/account/preferences/notifications', {
+      method: 'PUT',
+      body: payload,
+      token,
+    }),
+  savePrivacyPreferences: (token, payload) =>
+    request('/api/account/preferences/privacy', {
+      method: 'PUT',
+      body: payload,
+      token,
+    }),
+
+  // Phase 9: Client Profile Enhancement, Shared Username Update & Developer Updates
+  getClientProfile: (token) =>
+    request('/api/client/profile', { method: 'GET', token }),
+  updateClientProfile: (token, payload) =>
+    request('/api/client/profile', {
+      method: 'PUT',
+      body: payload,
+      token,
+    }),
+  updateAccountUsername: (token, username) =>
+    request('/api/account/username', {
+      method: 'PUT',
+      body: { username },
+      token,
+    }),
+  getProjectClientProfile: (token, projectId) =>
+    request(`/api/projects/${encodeURIComponent(projectId)}/client-profile`, {
+      method: 'GET',
+      token,
+    }),
 }
