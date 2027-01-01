@@ -1,3 +1,4 @@
+import httpx
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -283,8 +284,8 @@ class AuthFlowTestCase(unittest.TestCase):
             patch.object(Config, "SUPABASE_URL", "https://example.supabase.co"),
             patch.object(Config, "SUPABASE_PUBLISHABLE_KEY", "pub_key"),
             patch.object(Config, "SUPABASE_SERVICE_ROLE_KEY", "srv_key"),
-            patch.object(Config, "GMAIL_EMAIL", "sender@example.com"),
-            patch.object(Config, "GMAIL_APP_PASSWORD", "app_password"),
+            patch.object(Config, "RESEND_API_KEY", "test_resend_api_key"),
+            patch.object(Config, "EMAIL_FROM", "ClarifyAI <onboarding@resend.dev>"),
             patch.object(Config, "OTP_EXPIRY_SECONDS", 300),
             patch.object(Config, "OTP_MAX_ATTEMPTS", 3),
             patch.object(Config, "OTP_RESEND_COOLDOWN_SECONDS", 30),
@@ -659,26 +660,18 @@ class AuthFlowTestCase(unittest.TestCase):
             self.client.post("/api/auth/forgot-password", json={"email": "nobody@example.com"})
         limited = self.client.post("/api/auth/forgot-password", json={"email": "nobody@example.com"})
         self.assertEqual(limited.status_code, 429)
-
         sent_messages = []
 
-        class FakeSMTP:
-            def __init__(self, *_args, **_kwargs):
-                pass
+        def fake_resend_post(url, **kwargs):
+            sent_messages.append(kwargs["json"])
 
-            def __enter__(self):
-                return self
+            return httpx.Response(
+                200,
+                json={"id": f"test-email-{len(sent_messages)}"},
+                request=httpx.Request("POST", url),
+            )
 
-            def __exit__(self, *_args):
-                return False
-
-            def login(self, _user, _pwd):
-                return None
-
-            def send_message(self, msg):
-                sent_messages.append(msg)
-
-        with patch("email_service.smtplib.SMTP_SSL", FakeSMTP):
+        with patch("email_service.httpx.post", side_effect=fake_resend_post):
             send_welcome_email("alice@example.com", "alice_client", role="client")
             send_otp_email("bob@example.com", "bob_dev", "84920173", 300, role="developer")
             send_login_notification_email(
@@ -691,9 +684,9 @@ class AuthFlowTestCase(unittest.TestCase):
             )
 
         self.assertEqual(len(sent_messages), 4)
-        self.assertIn("Client", sent_messages[0]["Subject"])
-        self.assertIn("Developer", sent_messages[1]["Subject"])
-        self.assertIn("Developer", sent_messages[2]["Subject"])
+        self.assertIn("Client", sent_messages[0]["subject"])
+        self.assertIn("Developer", sent_messages[1]["subject"])
+        self.assertIn("Developer", sent_messages[2]["subject"])
 
 
 if __name__ == "__main__":

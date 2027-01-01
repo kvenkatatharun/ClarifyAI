@@ -70,7 +70,7 @@ def _parse_iso(ts: str | None) -> datetime:
 
 
 def _server_pepper() -> str:
-    return Config.SUPABASE_SERVICE_ROLE_KEY or Config.GMAIL_APP_PASSWORD or "clarifyai-dev-pepper"
+    return Config.SUPABASE_SERVICE_ROLE_KEY or Config.RESEND_API_KEY or "clarifyai-dev-pepper"
 
 
 def _generate_otp() -> str:

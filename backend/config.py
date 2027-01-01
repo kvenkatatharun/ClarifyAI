@@ -19,8 +19,15 @@ class Config:
         os.getenv("SUPABASE_SERVICE_ROLE_KEY") or os.getenv("SUPABASE_SECRET_KEY") or ""
     ).strip()
 
-    GMAIL_EMAIL: str = os.getenv("GMAIL_EMAIL", "").strip()
-    GMAIL_APP_PASSWORD: str = os.getenv("GMAIL_APP_PASSWORD", "").strip()
+    # Resend Email Configuration
+    RESEND_API_KEY: str = os.getenv("RESEND_API_KEY", "").strip()
+    EMAIL_FROM: str = os.getenv(
+    "EMAIL_FROM",
+    "ClarifyAI <onboarding@resend.dev>"
+    ).strip()
+
+    # RESEND_API_KEY: str = os.getenv("RESEND_API_KEY", "").strip()
+    # EMAIL_FROM: str = os.getenv("EMAIL_FROM", "").strip()
 
     FRONTEND_URL: str = os.getenv("FRONTEND_URL", "http://localhost:5173").strip().rstrip("/")
     CORS_ORIGINS: str = os.getenv("CORS_ORIGINS", "").strip()
@@ -60,8 +67,8 @@ class Config:
             "SUPABASE_URL": cls.SUPABASE_URL,
             "SUPABASE_PUBLISHABLE_KEY": cls.SUPABASE_PUBLISHABLE_KEY,
             "SUPABASE_SERVICE_ROLE_KEY": cls.SUPABASE_SERVICE_ROLE_KEY,
-            "GMAIL_EMAIL": cls.GMAIL_EMAIL,
-            "GMAIL_APP_PASSWORD": cls.GMAIL_APP_PASSWORD,
+            "RESEND_API_KEY": cls.RESEND_API_KEY,
+            "EMAIL_FROM": cls.EMAIL_FROM,
         }
         return [key for key, value in required.items() if not value]
 
